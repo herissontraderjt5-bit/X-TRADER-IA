@@ -105,10 +105,34 @@ export default function App() {
     if (!authToken) return;
     let unmounted = false;
 
+    let wsFailures = 0;
+
+    const fetchSnapshotRest = () => {
+      fetch('/api/terminal/snapshot', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      })
+        .then((r) => {
+          if (r.status === 401) {
+            setAuthToken(null);
+            return null;
+          }
+          return r.ok ? r.json() : null;
+        })
+        .then((data) => {
+          if (data) setSnapshot(data);
+        })
+        .catch(() => {});
+    };
+
     const connectWs = () => {
+      if (wsFailures >= 3) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws/client?token=${encodeURIComponent(authToken)}`);
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        wsFailures = 0;
+      };
 
       ws.onmessage = (ev) => {
         try {
@@ -123,30 +147,25 @@ export default function App() {
 
       ws.onclose = () => {
         if (unmounted) return;
-        reconnectTimerRef.current = window.setTimeout(connectWs, 2500);
+        wsFailures += 1;
+        if (wsFailures < 3) {
+          reconnectTimerRef.current = window.setTimeout(connectWs, 2500);
+        }
       };
     };
 
-    // Initial REST snapshot fetch + WebSocket subscription
-    fetch('/api/terminal/snapshot', {
-      headers: { Authorization: `Bearer ${authToken}` },
-    })
-      .then((r) => {
-        if (r.status === 401) {
-          setAuthToken(null);
-          return null;
-        }
-        return r.json();
-      })
-      .then((data) => {
-        if (data) setSnapshot(data);
-      })
-      .catch(() => {});
-
+    // Initial REST snapshot fetch + WebSocket subscription + HTTP polling fallback
+    fetchSnapshotRest();
     connectWs();
+    const pollTimer = window.setInterval(() => {
+      if (wsRef.current?.readyState !== WebSocket.OPEN) {
+        fetchSnapshotRest();
+      }
+    }, 4000);
 
     return () => {
       unmounted = true;
+      window.clearInterval(pollTimer);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) wsRef.current.close();
     };

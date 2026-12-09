@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { claimAuthPasscode, getAuthConfig, updateBridgeToken } from './db.ts';
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHash('sha256')
+    .update(`xtrader_session_${process.env.SUPABASE_SERVICE_ROLE_KEY || 'local_dev_secret'}`)
+    .digest('hex');
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 
 function getEnvPasscode(): string {
