@@ -26,23 +26,27 @@ import {
 } from './server/backtester.ts';
 import {
   categorizeSymbol,
-  db,
   deleteOpenPosition,
   getAiLogs,
   getAppState,
   getOpenPositions,
+  getPendingMt5OrderById,
+  getPendingMt5Orders,
   getProfiles,
   getRiskConfig,
   getStrategies,
   getSymbols,
   getTradeHistory,
+  hasPendingMt5OrderForSymbol,
   initDatabase,
   insertAiLog,
   insertClosedTrade,
+  insertPendingMt5Order,
   saveProfile,
   saveRiskConfig,
   saveStrategy,
   updateAppState,
+  updatePendingMt5OrderStatus,
   updateSymbolPreferences,
   upsertOpenPosition,
   upsertSymbol,
@@ -64,8 +68,6 @@ import type {
   TerminalSnapshot,
   Timeframe,
 } from './src/types/trading.ts';
-
-initDatabase();
 
 const app = express();
 app.use(express.json({ limit: '6mb' }));
@@ -116,7 +118,7 @@ function getConnectionStatus(mode: ExecutionMode): MT5ConnectionStatus {
   return isMt5Connected() ? 'CONNECTED_EA' : 'DISCONNECTED';
 }
 
-function computeStatsFromHistory(mode: ExecutionMode): {
+async function computeStatsFromHistory(mode: ExecutionMode): Promise<{
   dailyPnL: number;
   dailyTradeCount: number;
   totalTrades: number;
@@ -125,8 +127,8 @@ function computeStatsFromHistory(mode: ExecutionMode): {
   winRate: number;
   cumulativePnL: number;
   consecutiveLosses: number;
-} {
-  const history = getTradeHistory(500).filter((t) =>
+}> {
+  const history = (await getTradeHistory(500)).filter((t) =>
     mode === 'SIMULATION' ? t.mode === 'SIMULATION' : t.mode !== 'SIMULATION' && t.mode !== 'BACKTEST'
   );
   const today = new Date().toISOString().slice(0, 10);
@@ -155,9 +157,11 @@ function computeStatsFromHistory(mode: ExecutionMode): {
   };
 }
 
-function getEffectiveAccount(mode: ExecutionMode): AccountMetrics {
-  const stats = computeStatsFromHistory(mode);
-  const positions = getOpenPositions(mode);
+async function getEffectiveAccount(mode: ExecutionMode): Promise<AccountMetrics> {
+  const [stats, positions] = await Promise.all([
+    computeStatsFromHistory(mode),
+    getOpenPositions(mode),
+  ]);
   const floating = Number(positions.reduce((s, p) => s + p.profit, 0).toFixed(2));
 
   if (mode === 'SIMULATION') {
@@ -207,11 +211,28 @@ function getEffectiveAccount(mode: ExecutionMode): AccountMetrics {
   };
 }
 
-function buildSnapshot(): TerminalSnapshot {
-  const appState = getAppState();
+async function buildSnapshot(): Promise<TerminalSnapshot> {
+  const appState = await getAppState();
   const connectionStatus = getConnectionStatus(appState.executionMode);
-  const account = getEffectiveAccount(appState.executionMode);
-  const allSymbols = getSymbols();
+  const [
+    account,
+    allSymbols,
+    riskConfig,
+    strategies,
+    profiles,
+    openPositions,
+    tradeHistory,
+    aiLogs,
+  ] = await Promise.all([
+    getEffectiveAccount(appState.executionMode),
+    getSymbols(),
+    getRiskConfig(),
+    getStrategies(),
+    getProfiles(),
+    getOpenPositions(appState.executionMode),
+    getTradeHistory(200),
+    getAiLogs(100),
+  ]);
   const visibleSymbols =
     appState.executionMode === 'SIMULATION'
       ? allSymbols
@@ -225,21 +246,22 @@ function buildSnapshot(): TerminalSnapshot {
     connectionStatus,
     activeProfileName: appState.activeProfileName,
     account,
-    riskConfig: getRiskConfig(),
-    strategies: getStrategies(),
-    profiles: getProfiles(),
+    riskConfig,
+    strategies,
+    profiles,
     symbols: visibleSymbols,
-    openPositions: getOpenPositions(appState.executionMode),
-    tradeHistory: getTradeHistory(200),
-    aiLogs: getAiLogs(100),
+    openPositions,
+    tradeHistory,
+    aiLogs,
     latestConfluences: { ...latestConfluences },
     serverTime: new Date().toISOString(),
   };
 }
 
-function broadcastSnapshot(): void {
+async function broadcastSnapshot(): Promise<void> {
   if (clientWss.clients.size === 0) return;
-  const payload = JSON.stringify({ type: 'snapshot', data: buildSnapshot() });
+  const snap = await buildSnapshot();
+  const payload = JSON.stringify({ type: 'snapshot', data: snap });
   for (const client of clientWss.clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
@@ -247,8 +269,8 @@ function broadcastSnapshot(): void {
   }
 }
 
-function ensureSimulationMarketSeeded(): void {
-  const existing = getSymbols();
+async function ensureSimulationMarketSeeded(): Promise<void> {
+  const existing = await getSymbols();
   if (existing.some((s) => SANDBOX_SIM_SEEDS.some((seed) => seed.symbol === s.symbol))) {
     // Ensure candleStore has candles for simulation symbols
     for (const seed of SANDBOX_SIM_SEEDS) {
@@ -265,7 +287,7 @@ function ensureSimulationMarketSeeded(): void {
     candleStore.set(seed.symbol, candles);
     const last = candles[candles.length - 1];
     const spread = seed.tickSize * 12;
-    upsertSymbol({
+    await upsertSymbol({
       symbol: seed.symbol,
       baseSymbol: seed.symbol,
       category: seed.category,
@@ -295,12 +317,12 @@ function ensureSimulationMarketSeeded(): void {
   }
 }
 
-function advanceSimulationTick(): void {
-  ensureSimulationMarketSeeded();
+async function advanceSimulationTick(): Promise<void> {
+  await ensureSimulationMarketSeeded();
   simTickCounter += 1;
   const nowSec = Math.floor(Date.now() / 1000);
   const nowIso = new Date().toISOString();
-  const allSymbols = getSymbols();
+  const allSymbols = await getSymbols();
 
   for (const sym of allSymbols) {
     const seed = SANDBOX_SIM_SEEDS.find((s) => s.symbol === sym.symbol);
@@ -342,7 +364,7 @@ function advanceSimulationTick(): void {
     const prevClose = candles[Math.max(0, candles.length - 20)].close;
     const changePct = prevClose > 0 ? Number((((nextPrice - prevClose) / prevClose) * 100).toFixed(3)) : 0;
 
-    upsertSymbol({
+    await upsertSymbol({
       ...sym,
       bid: nextPrice,
       ask: Number((nextPrice + spreadVal).toFixed(sym.digits)),
@@ -354,9 +376,12 @@ function advanceSimulationTick(): void {
   }
 
   // Update simulation open positions PnL + SL/TP/Trailing/Break-even
-  const risk = getRiskConfig();
-  const simPositions = getOpenPositions('SIMULATION');
-  const updatedSymbolsMap = new Map(getSymbols().map((s) => [s.symbol, s]));
+  const [risk, simPositions, updatedSymbols] = await Promise.all([
+    getRiskConfig(),
+    getOpenPositions('SIMULATION'),
+    getSymbols(),
+  ]);
+  const updatedSymbolsMap = new Map(updatedSymbols.map((s) => [s.symbol, s]));
 
   for (const pos of simPositions) {
     const sym = updatedSymbolsMap.get(pos.symbol);
@@ -395,8 +420,8 @@ function advanceSimulationTick(): void {
         pos.direction === 'BUY' ? (closePrice - pos.openPrice) / pipSize : (pos.openPrice - closePrice) / pipSize;
       const finalProfit = Number((finalPips * pipValue * pos.lot).toFixed(2));
       simBalance = Number((simBalance + finalProfit).toFixed(2));
-      deleteOpenPosition(pos.ticket);
-      insertClosedTrade({
+      await deleteOpenPosition(pos.ticket);
+      await insertClosedTrade({
         id: `sim_close_${pos.ticket}_${Date.now()}`,
         ticket: pos.ticket,
         symbol: pos.symbol,
@@ -415,7 +440,7 @@ function advanceSimulationTick(): void {
         mode: 'SIMULATION',
       });
     } else {
-      upsertOpenPosition({
+      await upsertOpenPosition({
         ...pos,
         currentPrice: curPrice,
         sl: nextSl,
@@ -425,39 +450,41 @@ function advanceSimulationTick(): void {
   }
 }
 
-function runAiCycle(): void {
-  const appState = getAppState();
+async function runAiCycle(): Promise<void> {
+  const appState = await getAppState();
   const mode = appState.executionMode;
 
   if (mode === 'SIMULATION') {
-    advanceSimulationTick();
+    await advanceSimulationTick();
   }
 
   // Connection integrity watch for DEMO/REAL
   if ((mode === 'DEMO' || mode === 'REAL') && !isMt5Connected()) {
     if (appState.aiStatus === 'ANALYZING' || appState.aiStatus === 'TRADING') {
-      updateAppState({
+      await updateAppState({
         aiStatus: 'CONNECTION_ERROR',
         aiStatusReason: 'Conexão com o MetaTrader 5 perdida. Novas entradas bloqueadas.',
       });
     }
-    broadcastSnapshot();
+    await broadcastSnapshot();
     return;
   }
 
   // If connection recovered from CONNECTION_ERROR
   if ((mode === 'DEMO' || mode === 'REAL') && isMt5Connected() && appState.aiStatus === 'CONNECTION_ERROR') {
-    updateAppState({
+    await updateAppState({
       aiStatus: 'PAUSED',
       aiStatusReason: 'Conexão MT5 restabelecida. Retome a IA quando estiver pronto.',
     });
   }
 
-  const risk = getRiskConfig();
-  const strategies = getStrategies();
-  const symbols = getSymbols();
-  const account = getEffectiveAccount(mode);
-  const openPositions = getOpenPositions(mode);
+  const [risk, strategies, symbols, account, openPositions] = await Promise.all([
+    getRiskConfig(),
+    getStrategies(),
+    getSymbols(),
+    getEffectiveAccount(mode),
+    getOpenPositions(mode),
+  ]);
 
   const isAiActive = appState.aiStatus === 'ANALYZING' || appState.aiStatus === 'TRADING';
 
@@ -483,7 +510,7 @@ function runAiCycle(): void {
       analysisStatus = `Aguardando confluência (${confluence.score}/${risk.minAiScore})`;
     }
 
-    upsertSymbol({
+    await upsertSymbol({
       ...sym,
       trend: confluence.trend,
       volatility: relVol,
@@ -521,12 +548,12 @@ function runAiCycle(): void {
 
     if (!riskGate.allowed) {
       if (riskGate.triggeredDailyLimit && riskGate.nextAiStatus) {
-        updateAppState({
+        await updateAppState({
           aiStatus: riskGate.nextAiStatus,
           aiStatusReason: riskGate.reason,
           dailyLockDate: new Date().toISOString().slice(0, 10),
         });
-        insertAiLog({
+        await insertAiLog({
           id: `log_${crypto.randomUUID()}`,
           timestamp: new Date().toISOString(),
           symbol: sym.symbol,
@@ -544,7 +571,7 @@ function runAiCycle(): void {
         const logAction = riskGate.reason.includes('duplicada') || riskGate.reason.includes('região')
           ? 'BLOCKED_DUPLICATE'
           : 'BLOCKED_RISK';
-        insertAiLog({
+        await insertAiLog({
           id: `log_${crypto.randomUUID()}`,
           timestamp: new Date().toISOString(),
           symbol: sym.symbol,
@@ -570,7 +597,7 @@ function runAiCycle(): void {
     if (mode === 'SIMULATION') {
       const ticket = `SIM-${Math.floor(100000 + Math.random() * 899999)}`;
       const entryPrice = confluence.direction === 'BUY' ? sym.ask : sym.bid;
-      upsertOpenPosition({
+      await upsertOpenPosition({
         ticket,
         symbol: sym.symbol,
         direction: confluence.direction as 'BUY' | 'SELL',
@@ -588,8 +615,8 @@ function runAiCycle(): void {
         mode: 'SIMULATION',
         confirmedByMt5: true,
       });
-      updateAppState({ aiStatus: 'TRADING', aiStatusReason: `Operando em ${sym.symbol} (${confluence.direction})` });
-      insertAiLog({
+      await updateAppState({ aiStatus: 'TRADING', aiStatusReason: `Operando em ${sym.symbol} (${confluence.direction})` });
+      await insertAiLog({
         id: `log_${crypto.randomUUID()}`,
         timestamp: new Date().toISOString(),
         symbol: sym.symbol,
@@ -602,35 +629,31 @@ function runAiCycle(): void {
       });
     } else if (mode === 'DEMO' || mode === 'REAL') {
       // Never mark executed until MT5 confirms! Queue for EA execution.
-      const existingPending = db
-        .prepare("SELECT id FROM pending_mt5_orders WHERE symbol = ? AND status = 'PENDING_EA'")
-        .get(sym.symbol);
+      const existingPending = await hasPendingMt5OrderForSymbol(sym.symbol);
       if (!existingPending) {
         const orderId = `ord_${crypto.randomUUID()}`;
         const nowIso = new Date().toISOString();
-        db.prepare(
-          `INSERT INTO pending_mt5_orders (
-            id, action_type, symbol, direction, lot, sl, tp, ticket, strategy, ai_score, mode, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING_EA', ?, ?)`
-        ).run(
-          orderId,
-          confluence.direction === 'BUY' ? 'OPEN_BUY' : 'OPEN_SELL',
-          sym.symbol,
-          confluence.direction,
-          riskGate.normalizedLot,
-          riskGate.slPrice,
-          riskGate.tpPrice,
-          topStrat,
-          confluence.score,
+        await insertPendingMt5Order({
+          id: orderId,
+          action_type: confluence.direction === 'BUY' ? 'OPEN_BUY' : 'OPEN_SELL',
+          symbol: sym.symbol,
+          direction: confluence.direction,
+          lot: riskGate.normalizedLot,
+          sl: riskGate.slPrice,
+          tp: riskGate.tpPrice,
+          ticket: null,
+          strategy: topStrat,
+          ai_score: confluence.score,
           mode,
-          nowIso,
-          nowIso
-        );
-        updateAppState({
+          status: 'PENDING_EA',
+          created_at: nowIso,
+          updated_at: nowIso,
+        });
+        await updateAppState({
           aiStatus: 'TRADING',
           aiStatusReason: `Ordem enviada ao MT5 (${sym.symbol} ${confluence.direction}) aguardando confirmação.`,
         });
-        insertAiLog({
+        await insertAiLog({
           id: `log_${crypto.randomUUID()}`,
           timestamp: nowIso,
           symbol: sym.symbol,
@@ -645,624 +668,711 @@ function runAiCycle(): void {
     }
   }
 
-  broadcastSnapshot();
+  await broadcastSnapshot();
 }
 
 // ============================================================================
 // AUTHENTICATION ROUTES
 // ============================================================================
-app.get('/api/auth/status', (_req, res) => {
-  res.json(isAuthConfigured());
+app.get('/api/auth/status', async (_req, res, next) => {
+  try {
+    res.json(await isAuthConfigured());
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/auth/claim', (req, res) => {
-  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-  const result = claimFirstRunPasscode(passcode);
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
+app.post('/api/auth/claim', async (req, res, next) => {
+  try {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const result = await claimFirstRunPasscode(passcode);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const token = issueSessionToken();
+    res.json({ token });
+  } catch (err) {
+    next(err);
   }
-  const token = issueSessionToken();
-  res.json({ token });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-  if (!verifyOperatorPasscode(passcode)) {
-    res.status(401).json({ error: 'Senha inválida.' });
-    return;
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!(await verifyOperatorPasscode(passcode))) {
+      res.status(401).json({ error: 'Senha inválida.' });
+      return;
+    }
+    const token = issueSessionToken();
+    res.json({ token });
+  } catch (err) {
+    next(err);
   }
-  const token = issueSessionToken();
-  res.json({ token });
 });
 
 // ============================================================================
 // OPERATOR TERMINAL ROUTES (Authenticated)
 // ============================================================================
-app.get('/api/terminal/snapshot', requireOperatorAuth, (_req, res) => {
-  const appState = getAppState();
-  if (appState.executionMode === 'SIMULATION') {
-    ensureSimulationMarketSeeded();
+app.get('/api/terminal/snapshot', requireOperatorAuth, async (_req, res, next) => {
+  try {
+    const appState = await getAppState();
+    if (appState.executionMode === 'SIMULATION') {
+      await ensureSimulationMarketSeeded();
+    }
+    res.json(await buildSnapshot());
+  } catch (err) {
+    next(err);
   }
-  res.json(buildSnapshot());
 });
 
-app.get('/api/terminal/candles/:symbol', requireOperatorAuth, (req, res) => {
-  const symbol = String(req.params.symbol || '').trim();
-  const appState = getAppState();
-  if (appState.executionMode === 'SIMULATION' && !candleStore.has(symbol)) {
-    ensureSimulationMarketSeeded();
+app.get('/api/terminal/candles/:symbol', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const symbol = String(req.params.symbol || '').trim();
+    const appState = await getAppState();
+    if (appState.executionMode === 'SIMULATION' && !candleStore.has(symbol)) {
+      await ensureSimulationMarketSeeded();
+    }
+    const candles = candleStore.get(symbol) || [];
+    res.json({
+      symbol,
+      candles,
+      confluence: latestConfluences[symbol] || null,
+    });
+  } catch (err) {
+    next(err);
   }
-  const candles = candleStore.get(symbol) || [];
-  res.json({
-    symbol,
-    candles,
-    confluence: latestConfluences[symbol] || null,
-  });
 });
 
-app.post('/api/ai/control', requireOperatorAuth, (req, res) => {
-  const action = String(req.body?.action || '').toUpperCase();
-  const state = getAppState();
-  const mode = state.executionMode;
+app.post('/api/ai/control', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const action = String(req.body?.action || '').toUpperCase();
+    const state = await getAppState();
+    const mode = state.executionMode;
 
-  if (action === 'PAUSE') {
-    updateAppState({
+    if (action === 'PAUSE') {
+      await updateAppState({
+        aiStatus: 'PAUSED',
+        aiStatusReason: 'IA pausada manualmente. Posições abertas permanecem protegidas pelos stops.',
+      });
+    } else if (action === 'STOP') {
+      await updateAppState({
+        aiStatus: 'DISABLED',
+        aiStatusReason: null,
+      });
+    } else if (action === 'START') {
+      if ((mode === 'DEMO' || mode === 'REAL') && !isMt5Connected()) {
+        await updateAppState({
+          aiStatus: 'CONNECTION_ERROR',
+          aiStatusReason: 'Conecte o Expert Advisor no MetaTrader 5 ou selecione o Modo Simulação para testar.',
+        });
+        res.status(409).json({
+          error: 'MetaTrader 5 não conectado. Conecte o EA ou altere para Modo Simulação.',
+          snapshot: await buildSnapshot(),
+        });
+        return;
+      }
+      if (mode === 'REAL' && !state.realModeConfirmed) {
+        res.status(403).json({ error: 'Confirme explicitamente o Modo REAL antes de iniciar a IA em conta real.' });
+        return;
+      }
+      enteredRegions.clear();
+      await updateAppState({
+        aiStatus: 'ANALYZING',
+        aiStatusReason: 'Monitorando ativos autorizados e avaliando confluência.',
+      });
+    } else {
+      res.status(400).json({ error: 'Ação inválida.' });
+      return;
+    }
+
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/mode', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const nextMode = String(req.body?.mode || '').toUpperCase() as ExecutionMode;
+    const confirmReal = Boolean(req.body?.confirmReal);
+    if (!['DEMO', 'BACKTEST', 'SIMULATION', 'REAL'].includes(nextMode)) {
+      res.status(400).json({ error: 'Modo de execução inválido.' });
+      return;
+    }
+
+    if (nextMode === 'REAL' && !confirmReal) {
+      res.status(400).json({ error: 'Ativação do modo REAL requer confirmação explícita de risco financeiro.' });
+      return;
+    }
+
+    if (nextMode === 'SIMULATION') {
+      await ensureSimulationMarketSeeded();
+    }
+
+    await updateAppState({
+      executionMode: nextMode,
+      realModeConfirmed: nextMode === 'REAL' ? confirmReal : false,
       aiStatus: 'PAUSED',
-      aiStatusReason: 'IA pausada manualmente. Posições abertas permanecem protegidas pelos stops.',
+      aiStatusReason: `Modo alterado para ${nextMode}. Revise o gerenciamento antes de iniciar a IA.`,
     });
-  } else if (action === 'STOP') {
-    updateAppState({
-      aiStatus: 'DISABLED',
-      aiStatusReason: null,
-    });
-  } else if (action === 'START') {
-    if ((mode === 'DEMO' || mode === 'REAL') && !isMt5Connected()) {
-      updateAppState({
-        aiStatus: 'CONNECTION_ERROR',
-        aiStatusReason: 'Conecte o Expert Advisor no MetaTrader 5 ou selecione o Modo Simulação para testar.',
-      });
-      res.status(409).json({
-        error: 'MetaTrader 5 não conectado. Conecte o EA ou altere para Modo Simulação.',
-        snapshot: buildSnapshot(),
-      });
+
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/risk-config', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const incoming = req.body as Partial<RiskConfig>;
+    const current = await getRiskConfig();
+    const next: RiskConfig = {
+      ...current,
+      ...incoming,
+      defaultLot: Math.max(0.01, Number(incoming.defaultLot ?? current.defaultLot)),
+      dailyStopLossMoney: Math.max(1, Number(incoming.dailyStopLossMoney ?? current.dailyStopLossMoney)),
+      dailyTakeProfitMoney: Math.max(1, Number(incoming.dailyTakeProfitMoney ?? current.dailyTakeProfitMoney)),
+      maxDailyTrades: Math.max(1, Math.round(Number(incoming.maxDailyTrades ?? current.maxDailyTrades))),
+      maxConsecutiveLosses: Math.max(1, Math.round(Number(incoming.maxConsecutiveLosses ?? current.maxConsecutiveLosses))),
+      maxRiskPerTradePct: Math.max(0.1, Math.min(25, Number(incoming.maxRiskPerTradePct ?? current.maxRiskPerTradePct))),
+      maxSimultaneousPositions: Math.max(
+        1,
+        Math.round(Number(incoming.maxSimultaneousPositions ?? current.maxSimultaneousPositions))
+      ),
+      minAiScore: Math.max(0, Math.min(100, Math.round(Number(incoming.minAiScore ?? current.minAiScore)))),
+    };
+
+    await saveRiskConfig(next);
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/strategies/:id', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const id = String(req.params.id || '');
+    const strategies = await getStrategies();
+    const found = strategies.find((s) => s.id === id);
+    if (!found) {
+      res.status(404).json({ error: 'Estratégia não encontrada.' });
       return;
     }
-    if (mode === 'REAL' && !state.realModeConfirmed) {
-      res.status(403).json({ error: 'Confirme explicitamente o Modo REAL antes de iniciar a IA em conta real.' });
+    const updated: StrategyConfig = {
+      ...found,
+      ...req.body,
+      id: found.id,
+    };
+    await saveStrategy(updated);
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/profiles', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    if (!name || name.length > 40) {
+      res.status(400).json({ error: 'Nome de perfil inválido.' });
       return;
     }
-    enteredRegions.clear();
-    updateAppState({
-      aiStatus: 'ANALYZING',
-      aiStatusReason: 'Monitorando ativos autorizados e avaliando confluência.',
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    await saveProfile({
+      id,
+      name,
+      description: description || 'Perfil personalizado de gerenciamento e IA.',
+      riskConfig: await getRiskConfig(),
+      isSystem: false,
     });
-  } else {
-    res.status(400).json({ error: 'Ação inválida.' });
-    return;
+    await updateAppState({ activeProfileName: name });
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
   }
-
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
 });
 
-app.post('/api/mode', requireOperatorAuth, (req, res) => {
-  const nextMode = String(req.body?.mode || '').toUpperCase() as ExecutionMode;
-  const confirmReal = Boolean(req.body?.confirmReal);
-  if (!['DEMO', 'BACKTEST', 'SIMULATION', 'REAL'].includes(nextMode)) {
-    res.status(400).json({ error: 'Modo de execução inválido.' });
-    return;
+app.post('/api/profiles/:id/apply', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const id = String(req.params.id || '');
+    const profile = (await getProfiles()).find((p) => p.id === id);
+    if (!profile) {
+      res.status(404).json({ error: 'Perfil não encontrado.' });
+      return;
+    }
+    await saveRiskConfig(profile.riskConfig);
+    await updateAppState({ activeProfileName: profile.name });
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
   }
-
-  if (nextMode === 'REAL' && !confirmReal) {
-    res.status(400).json({ error: 'Ativação do modo REAL requer confirmação explícita de risco financeiro.' });
-    return;
-  }
-
-  if (nextMode === 'SIMULATION') {
-    ensureSimulationMarketSeeded();
-  }
-
-  updateAppState({
-    executionMode: nextMode,
-    realModeConfirmed: nextMode === 'REAL' ? confirmReal : false,
-    aiStatus: 'PAUSED',
-    aiStatusReason: `Modo alterado para ${nextMode}. Revise o gerenciamento antes de iniciar a IA.`,
-  });
-
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
 });
 
-app.put('/api/risk-config', requireOperatorAuth, (req, res) => {
-  const incoming = req.body as Partial<RiskConfig>;
-  const current = getRiskConfig();
-  const next: RiskConfig = {
-    ...current,
-    ...incoming,
-    defaultLot: Math.max(0.01, Number(incoming.defaultLot ?? current.defaultLot)),
-    dailyStopLossMoney: Math.max(1, Number(incoming.dailyStopLossMoney ?? current.dailyStopLossMoney)),
-    dailyTakeProfitMoney: Math.max(1, Number(incoming.dailyTakeProfitMoney ?? current.dailyTakeProfitMoney)),
-    maxDailyTrades: Math.max(1, Math.round(Number(incoming.maxDailyTrades ?? current.maxDailyTrades))),
-    maxConsecutiveLosses: Math.max(1, Math.round(Number(incoming.maxConsecutiveLosses ?? current.maxConsecutiveLosses))),
-    maxRiskPerTradePct: Math.max(0.1, Math.min(25, Number(incoming.maxRiskPerTradePct ?? current.maxRiskPerTradePct))),
-    maxSimultaneousPositions: Math.max(
-      1,
-      Math.round(Number(incoming.maxSimultaneousPositions ?? current.maxSimultaneousPositions))
-    ),
-    minAiScore: Math.max(0, Math.min(100, Math.round(Number(incoming.minAiScore ?? current.minAiScore)))),
-  };
-
-  saveRiskConfig(next);
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
+app.patch('/api/symbols/:symbol', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const symbol = decodeURIComponent(String(req.params.symbol || ''));
+    const patch: Partial<Pick<SymbolInfo, 'isFavorite' | 'aiEnabled' | 'customLot'>> = {};
+    if (typeof req.body?.isFavorite === 'boolean') patch.isFavorite = req.body.isFavorite;
+    if (typeof req.body?.aiEnabled === 'boolean') patch.aiEnabled = req.body.aiEnabled;
+    if (req.body?.customLot === null || typeof req.body?.customLot === 'number') {
+      patch.customLot = req.body.customLot === null ? null : Math.max(0.01, Number(req.body.customLot));
+    }
+    await updateSymbolPreferences(symbol, patch);
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.put('/api/strategies/:id', requireOperatorAuth, (req, res) => {
-  const id = String(req.params.id || '');
-  const strategies = getStrategies();
-  const found = strategies.find((s) => s.id === id);
-  if (!found) {
-    res.status(404).json({ error: 'Estratégia não encontrada.' });
-    return;
+app.post('/api/positions/:ticket/close', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const ticket = String(req.params.ticket || '');
+    const state = await getAppState();
+    const pos = (await getOpenPositions(state.executionMode)).find((p) => p.ticket === ticket);
+    if (!pos) {
+      res.status(404).json({ error: 'Posição não encontrada.' });
+      return;
+    }
+
+    if (state.executionMode === 'SIMULATION') {
+      simBalance = Number((simBalance + pos.profit).toFixed(2));
+      await deleteOpenPosition(ticket);
+      await insertClosedTrade({
+        id: `sim_manual_${ticket}_${Date.now()}`,
+        ticket: pos.ticket,
+        symbol: pos.symbol,
+        direction: pos.direction,
+        lot: pos.lot,
+        openPrice: pos.openPrice,
+        closePrice: pos.currentPrice,
+        sl: pos.sl,
+        tp: pos.tp,
+        strategy: pos.strategy,
+        aiScore: pos.aiScore,
+        openTime: pos.openTime,
+        closeTime: new Date().toISOString(),
+        profit: pos.profit,
+        outcome: pos.profit >= 0 ? 'WIN' : 'LOSS',
+        mode: 'SIMULATION',
+      });
+    } else {
+      const nowIso = new Date().toISOString();
+      await insertPendingMt5Order({
+        id: `close_${crypto.randomUUID()}`,
+        action_type: 'CLOSE_POSITION',
+        symbol: pos.symbol,
+        direction: pos.direction,
+        lot: pos.lot,
+        sl: pos.sl,
+        tp: pos.tp,
+        ticket: pos.ticket,
+        strategy: pos.strategy,
+        ai_score: pos.aiScore,
+        mode: state.executionMode,
+        status: 'PENDING_EA',
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+    }
+
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
   }
-  const updated: StrategyConfig = {
-    ...found,
-    ...req.body,
-    id: found.id,
-  };
-  saveStrategy(updated);
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
 });
 
-app.post('/api/profiles', requireOperatorAuth, (req, res) => {
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-  if (!name || name.length > 40) {
-    res.status(400).json({ error: 'Nome de perfil inválido.' });
-    return;
-  }
-  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-  saveProfile({
-    id,
-    name,
-    description: description || 'Perfil personalizado de gerenciamento e IA.',
-    riskConfig: getRiskConfig(),
-    isSystem: false,
-  });
-  updateAppState({ activeProfileName: name });
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
-});
+app.post('/api/backtest/run', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const symbolName = typeof req.body?.symbol === 'string' ? req.body.symbol : 'EURUSD';
+    const timeframe = (typeof req.body?.timeframe === 'string' ? req.body.timeframe : 'M15') as Timeframe;
+    const initialBalance = Math.max(50, Number(req.body?.initialBalance ?? 500));
 
-app.post('/api/profiles/:id/apply', requireOperatorAuth, (req, res) => {
-  const id = String(req.params.id || '');
-  const profile = getProfiles().find((p) => p.id === id);
-  if (!profile) {
-    res.status(404).json({ error: 'Perfil não encontrado.' });
-    return;
-  }
-  saveRiskConfig(profile.riskConfig);
-  updateAppState({ activeProfileName: profile.name });
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
-});
+    await ensureSimulationMarketSeeded();
+    const allSymbols = await getSymbols();
+    const sym = allSymbols.find((s) => s.symbol === symbolName) || allSymbols[0];
+    const seed = SANDBOX_SIM_SEEDS.find((s) => s.symbol === sym.symbol) || SANDBOX_SIM_SEEDS[0];
+    const candles =
+      candleStore.get(sym.symbol) && candleStore.get(sym.symbol)!.length >= 160
+        ? candleStore.get(sym.symbol)!
+        : generateHistoricalCandles(seed.basePrice, seed.digits, 260, 900);
 
-app.patch('/api/symbols/:symbol', requireOperatorAuth, (req, res) => {
-  const symbol = decodeURIComponent(String(req.params.symbol || ''));
-  const patch: Partial<Pick<SymbolInfo, 'isFavorite' | 'aiEnabled' | 'customLot'>> = {};
-  if (typeof req.body?.isFavorite === 'boolean') patch.isFavorite = req.body.isFavorite;
-  if (typeof req.body?.aiEnabled === 'boolean') patch.aiEnabled = req.body.aiEnabled;
-  if (req.body?.customLot === null || typeof req.body?.customLot === 'number') {
-    patch.customLot = req.body.customLot === null ? null : Math.max(0.01, Number(req.body.customLot));
-  }
-  updateSymbolPreferences(symbol, patch);
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
-});
-
-app.post('/api/positions/:ticket/close', requireOperatorAuth, (req, res) => {
-  const ticket = String(req.params.ticket || '');
-  const state = getAppState();
-  const pos = getOpenPositions(state.executionMode).find((p) => p.ticket === ticket);
-  if (!pos) {
-    res.status(404).json({ error: 'Posição não encontrada.' });
-    return;
-  }
-
-  if (state.executionMode === 'SIMULATION') {
-    simBalance = Number((simBalance + pos.profit).toFixed(2));
-    deleteOpenPosition(ticket);
-    insertClosedTrade({
-      id: `sim_manual_${ticket}_${Date.now()}`,
-      ticket: pos.ticket,
-      symbol: pos.symbol,
-      direction: pos.direction,
-      lot: pos.lot,
-      openPrice: pos.openPrice,
-      closePrice: pos.currentPrice,
-      sl: pos.sl,
-      tp: pos.tp,
-      strategy: pos.strategy,
-      aiScore: pos.aiScore,
-      openTime: pos.openTime,
-      closeTime: new Date().toISOString(),
-      profit: pos.profit,
-      outcome: pos.profit >= 0 ? 'WIN' : 'LOSS',
-      mode: 'SIMULATION',
+    const [strategies, riskConfig] = await Promise.all([getStrategies(), getRiskConfig()]);
+    const result = runBacktestSimulation({
+      symbolInfo: sym,
+      timeframe,
+      candles,
+      strategies,
+      riskConfig,
+      initialBalance,
     });
-  } else {
-    const nowIso = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO pending_mt5_orders (
-        id, action_type, symbol, direction, lot, sl, tp, ticket, strategy, ai_score, mode, status, created_at, updated_at
-      ) VALUES (?, 'CLOSE_POSITION', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_EA', ?, ?)`
-    ).run(
-      `close_${crypto.randomUUID()}`,
-      pos.symbol,
-      pos.direction,
-      pos.lot,
-      pos.sl,
-      pos.tp,
-      pos.ticket,
-      pos.strategy,
-      pos.aiScore,
-      state.executionMode,
-      nowIso,
-      nowIso
-    );
+
+    res.json(result);
+  } catch (err) {
+    next(err);
   }
-
-  const snap = buildSnapshot();
-  broadcastSnapshot();
-  res.json(snap);
-});
-
-app.post('/api/backtest/run', requireOperatorAuth, (req, res) => {
-  const symbolName = typeof req.body?.symbol === 'string' ? req.body.symbol : 'EURUSD';
-  const timeframe = (typeof req.body?.timeframe === 'string' ? req.body.timeframe : 'M15') as Timeframe;
-  const initialBalance = Math.max(50, Number(req.body?.initialBalance ?? 500));
-
-  ensureSimulationMarketSeeded();
-  const sym =
-    getSymbols().find((s) => s.symbol === symbolName) ||
-    getSymbols()[0];
-  const seed = SANDBOX_SIM_SEEDS.find((s) => s.symbol === sym.symbol) || SANDBOX_SIM_SEEDS[0];
-  const candles =
-    candleStore.get(sym.symbol) && candleStore.get(sym.symbol)!.length >= 160
-      ? candleStore.get(sym.symbol)!
-      : generateHistoricalCandles(seed.basePrice, seed.digits, 260, 900);
-
-  const result = runBacktestSimulation({
-    symbolInfo: sym,
-    timeframe,
-    candles,
-    strategies: getStrategies(),
-    riskConfig: getRiskConfig(),
-    initialBalance,
-  });
-
-  res.json(result);
 });
 
 let lastBridgeAttemptAt: string | null = null;
 let lastBridgeStatus: 'NO_REQUEST_YET' | 'CONNECTED' | 'AUTH_ERROR' = 'NO_REQUEST_YET';
 let lastBridgeNote = 'Nenhuma requisição do EA MT5 chegou a este servidor ainda.';
 
-app.get('/api/mt5/bridge-config', requireOperatorAuth, (req, res) => {
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000');
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https');
-  const isAiStudioPreviewProxy = host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
-  res.json({
-    bridgeToken: getBridgeToken(),
-    serverUrl: `${proto}://${host}`,
-    eaDownloadUrl: '/mql5/AI_Trading_MT5_Bridge.mq5',
-    connectionStatus: getConnectionStatus(getAppState().executionMode),
-    lastHeartbeatAt: liveMt5Account.lastHeartbeatAt,
-    isAiStudioPreviewProxy,
-    lastBridgeAttemptAt,
-    lastBridgeStatus,
-    lastBridgeNote,
-  });
+app.get('/api/mt5/bridge-config', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000');
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https');
+    const isAiStudioPreviewProxy = host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
+    const [bridgeToken, appState] = await Promise.all([getBridgeToken(), getAppState()]);
+    res.json({
+      bridgeToken,
+      serverUrl: `${proto}://${host}`,
+      eaDownloadUrl: '/mql5/AI_Trading_MT5_Bridge.mq5',
+      connectionStatus: getConnectionStatus(appState.executionMode),
+      lastHeartbeatAt: liveMt5Account.lastHeartbeatAt,
+      isAiStudioPreviewProxy,
+      lastBridgeAttemptAt,
+      lastBridgeStatus,
+      lastBridgeNote,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/mt5/rotate-token', requireOperatorAuth, (_req, res) => {
-  const token = rotateBridgeToken();
-  res.json({ bridgeToken: token });
+app.post('/api/mt5/rotate-token', requireOperatorAuth, async (_req, res, next) => {
+  try {
+    const token = await rotateBridgeToken();
+    res.json({ bridgeToken: token });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/mt5/ea-source', requireOperatorAuth, (req, res) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const serverUrl = `${proto}://${host}`;
-  const bridgeToken = getBridgeToken();
+app.get('/api/mt5/ea-source', requireOperatorAuth, async (req, res, next) => {
+  try {
+    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const serverUrl = `${proto}://${host}`;
+    const bridgeToken = await getBridgeToken();
 
-  const filePath = path.resolve(process.cwd(), 'public/mql5/AI_Trading_MT5_Bridge.mq5');
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const configuredSource = raw
-    .replace('https://YOUR_APP_URL', serverUrl)
-    .replace('COLE_SEU_TOKEN_AQUI', bridgeToken);
+    const filePath = path.resolve(process.cwd(), 'public/mql5/AI_Trading_MT5_Bridge.mq5');
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const configuredSource = raw
+      .replace('https://YOUR_APP_URL', serverUrl)
+      .replace('COLE_SEU_TOKEN_AQUI', bridgeToken);
 
-  res.json({
-    filename: 'AI_Trading_MT5_Bridge.mq5',
-    content: configuredSource,
-  });
+    res.json({
+      filename: 'AI_Trading_MT5_Bridge.mq5',
+      content: configuredSource,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ============================================================================
 // METATRADER 5 EXPERT ADVISOR BRIDGE ROUTES (Authenticated via Bridge Token)
 // ============================================================================
-app.use('/api/mt5', (req, res, next) => {
-  if (
-    req.path === '/bridge-config' ||
-    req.path === '/rotate-token' ||
-    req.path === '/ea-source'
-  ) {
+app.use('/api/mt5', async (req, res, next) => {
+  try {
+    if (
+      req.path === '/bridge-config' ||
+      req.path === '/rotate-token' ||
+      req.path === '/ea-source'
+    ) {
+      next();
+      return;
+    }
+    lastBridgeAttemptAt = new Date().toISOString();
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken = typeof req.headers['x-mt5-token'] === 'string' ? req.headers['x-mt5-token'] : '';
+    if (!(await verifyMt5BridgeToken(bearer || headerToken))) {
+      lastBridgeStatus = 'AUTH_ERROR';
+      lastBridgeNote = `Requisição ${req.method} ${req.path} bloqueada: token de ponte MT5 inválido ou desatualizado.`;
+    } else {
+      lastBridgeStatus = 'CONNECTED';
+      lastBridgeNote = `Pacote autenticado recebido via ${req.method} ${req.path}.`;
+    }
     next();
-    return;
+  } catch (err) {
+    next(err);
   }
-  lastBridgeAttemptAt = new Date().toISOString();
-  const authHeader = req.headers.authorization || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const headerToken = typeof req.headers['x-mt5-token'] === 'string' ? req.headers['x-mt5-token'] : '';
-  if (!verifyMt5BridgeToken(bearer || headerToken)) {
-    lastBridgeStatus = 'AUTH_ERROR';
-    lastBridgeNote = `Requisição ${req.method} ${req.path} bloqueada: token de ponte MT5 inválido ou desatualizado.`;
-  } else {
-    lastBridgeStatus = 'CONNECTED';
-    lastBridgeNote = `Pacote autenticado recebido via ${req.method} ${req.path}.`;
-  }
-  next();
 });
 
-app.post('/api/mt5/heartbeat', requireMt5BridgeAuth, (req, res) => {
-  const b = req.body || {};
-  const tradeMode = b.tradeMode === 'REAL' ? 'REAL' : 'DEMO';
+app.post('/api/mt5/heartbeat', requireMt5BridgeAuth, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const tradeMode = b.tradeMode === 'REAL' ? 'REAL' : 'DEMO';
 
-  liveMt5Account = {
-    ...liveMt5Account,
-    balance: Number(b.balance ?? 0),
-    equity: Number(b.equity ?? 0),
-    marginUsed: Number(b.marginUsed ?? 0),
-    freeMargin: Number(b.freeMargin ?? 0),
-    marginLevel: Number(b.marginLevel ?? 0),
-    brokerName: String(b.brokerName || 'Corretora MT5'),
-    accountNumber: String(b.accountNumber || '—'),
-    currency: String(b.currency || 'USD'),
-    leverage: Number(b.leverage ?? 100),
-    tradeAllowed: Boolean(b.tradeAllowed),
-    mt5TradeMode: tradeMode,
-    lastHeartbeatAt: new Date().toISOString(),
-  };
+    liveMt5Account = {
+      ...liveMt5Account,
+      balance: Number(b.balance ?? 0),
+      equity: Number(b.equity ?? 0),
+      marginUsed: Number(b.marginUsed ?? 0),
+      freeMargin: Number(b.freeMargin ?? 0),
+      marginLevel: Number(b.marginLevel ?? 0),
+      brokerName: String(b.brokerName || 'Corretora MT5'),
+      accountNumber: String(b.accountNumber || '—'),
+      currency: String(b.currency || 'USD'),
+      leverage: Number(b.leverage ?? 100),
+      tradeAllowed: Boolean(b.tradeAllowed),
+      mt5TradeMode: tradeMode,
+      lastHeartbeatAt: new Date().toISOString(),
+    };
 
-  // Sync open positions reported by MT5 (authoritative broker state)
-  if (Array.isArray(b.positions)) {
-    const appMode = tradeMode === 'REAL' ? 'REAL' : 'DEMO';
-    const currentDbTickets = new Set(getOpenPositions(appMode).map((p) => p.ticket));
-    const liveTickets = new Set<string>();
+    // Sync open positions reported by MT5 (authoritative broker state)
+    if (Array.isArray(b.positions)) {
+      const appMode = tradeMode === 'REAL' ? 'REAL' : 'DEMO';
+      const existingPositions = await getOpenPositions(appMode);
+      const existingMap = new Map(existingPositions.map((p) => [p.ticket, p]));
+      const currentDbTickets = new Set(existingPositions.map((p) => p.ticket));
+      const liveTickets = new Set<string>();
 
-    for (const p of b.positions) {
-      const ticket = String(p.ticket || '');
-      if (!ticket) continue;
-      liveTickets.add(ticket);
-      const existing = getOpenPositions(appMode).find((x) => x.ticket === ticket);
-      upsertOpenPosition({
-        ticket,
-        symbol: String(p.symbol || ''),
-        direction: p.direction === 'SELL' ? 'SELL' : 'BUY',
-        lot: Number(p.lot ?? 0.01),
-        openPrice: Number(p.openPrice ?? 0),
-        currentPrice: Number(p.currentPrice ?? 0),
-        sl: Number(p.sl ?? 0),
-        tp: Number(p.tp ?? 0),
-        profit: Number(p.profit ?? 0),
-        swap: Number(p.swap ?? 0),
-        commission: Number(p.commission ?? 0),
-        strategy: existing?.strategy || 'MetaTrader 5',
-        aiScore: existing?.aiScore || 0,
-        openTime: String(p.openTime || new Date().toISOString()),
-        mode: appMode,
-        confirmedByMt5: true,
-      });
-    }
+      for (const p of b.positions) {
+        const ticket = String(p.ticket || '');
+        if (!ticket) continue;
+        liveTickets.add(ticket);
+        const existing = existingMap.get(ticket);
+        await upsertOpenPosition({
+          ticket,
+          symbol: String(p.symbol || ''),
+          direction: p.direction === 'SELL' ? 'SELL' : 'BUY',
+          lot: Number(p.lot ?? 0.01),
+          openPrice: Number(p.openPrice ?? 0),
+          currentPrice: Number(p.currentPrice ?? 0),
+          sl: Number(p.sl ?? 0),
+          tp: Number(p.tp ?? 0),
+          profit: Number(p.profit ?? 0),
+          swap: Number(p.swap ?? 0),
+          commission: Number(p.commission ?? 0),
+          strategy: existing?.strategy || 'MetaTrader 5',
+          aiScore: existing?.aiScore || 0,
+          openTime: String(p.openTime || new Date().toISOString()),
+          mode: appMode,
+          confirmedByMt5: true,
+        });
+      }
 
-    // Move positions that were closed on MT5 (e.g. SL/TP hit on broker) to trade_history
-    for (const oldTicket of currentDbTickets) {
-      if (!liveTickets.has(oldTicket)) {
-        const closedPos = getOpenPositions(appMode).find((x) => x.ticket === oldTicket);
-        if (closedPos) {
-          deleteOpenPosition(oldTicket);
-          insertClosedTrade({
-            id: `mt5_closed_${oldTicket}_${Date.now()}`,
-            ticket: oldTicket,
-            symbol: closedPos.symbol,
-            direction: closedPos.direction,
-            lot: closedPos.lot,
-            openPrice: closedPos.openPrice,
-            closePrice: closedPos.currentPrice,
-            sl: closedPos.sl,
-            tp: closedPos.tp,
-            strategy: closedPos.strategy,
-            aiScore: closedPos.aiScore,
-            openTime: closedPos.openTime,
-            closeTime: new Date().toISOString(),
-            profit: closedPos.profit,
-            outcome: closedPos.profit >= 0 ? 'WIN' : 'LOSS',
-            mode: appMode,
-          });
+      // Move positions that were closed on MT5 (e.g. SL/TP hit on broker) to trade_history
+      for (const oldTicket of currentDbTickets) {
+        if (!liveTickets.has(oldTicket)) {
+          const closedPos = existingMap.get(oldTicket);
+          if (closedPos) {
+            await deleteOpenPosition(oldTicket);
+            await insertClosedTrade({
+              id: `mt5_closed_${oldTicket}_${Date.now()}`,
+              ticket: oldTicket,
+              symbol: closedPos.symbol,
+              direction: closedPos.direction,
+              lot: closedPos.lot,
+              openPrice: closedPos.openPrice,
+              closePrice: closedPos.currentPrice,
+              sl: closedPos.sl,
+              tp: closedPos.tp,
+              strategy: closedPos.strategy,
+              aiScore: closedPos.aiScore,
+              openTime: closedPos.openTime,
+              closeTime: new Date().toISOString(),
+              profit: closedPos.profit,
+              outcome: closedPos.profit >= 0 ? 'WIN' : 'LOSS',
+              mode: appMode,
+            });
+          }
         }
       }
     }
-  }
 
-  broadcastSnapshot();
-  res.json({ ok: true, serverTime: new Date().toISOString() });
+    await broadcastSnapshot();
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/mt5/symbols', requireMt5BridgeAuth, (req, res) => {
-  const list = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
-  const nowIso = new Date().toISOString();
-  const existingMap = new Map(getSymbols().map((s) => [s.symbol, s]));
+app.post('/api/mt5/symbols', requireMt5BridgeAuth, async (req, res, next) => {
+  try {
+    const list = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+    const nowIso = new Date().toISOString();
+    const existingMap = new Map((await getSymbols()).map((s) => [s.symbol, s]));
 
-  for (const item of list) {
-    const symName = String(item.symbol || '').trim();
-    if (!symName) continue;
-    const prev = existingMap.get(symName);
-    const candles: Candle[] = Array.isArray(item.candles)
-      ? item.candles.map((c: Record<string, unknown>) => ({
-          time: Number(c.time ?? 0),
-          open: Number(c.open ?? 0),
-          high: Number(c.high ?? 0),
-          low: Number(c.low ?? 0),
-          close: Number(c.close ?? 0),
-          tickVolume: Number(c.tickVolume ?? 0),
-          realVolume: Number(c.realVolume ?? 0),
-        }))
-      : [];
+    for (const item of list) {
+      const symName = String(item.symbol || '').trim();
+      if (!symName) continue;
+      const prev = existingMap.get(symName);
+      const candles: Candle[] = Array.isArray(item.candles)
+        ? item.candles.map((c: Record<string, unknown>) => ({
+            time: Number(c.time ?? 0),
+            open: Number(c.open ?? 0),
+            high: Number(c.high ?? 0),
+            low: Number(c.low ?? 0),
+            close: Number(c.close ?? 0),
+            tickVolume: Number(c.tickVolume ?? 0),
+            realVolume: Number(c.realVolume ?? 0),
+          }))
+        : [];
 
-    if (candles.length > 0) {
-      candleStore.set(symName, candles);
+      if (candles.length > 0) {
+        candleStore.set(symName, candles);
+      }
+
+      const { volumes, source } = candles.length > 0 ? getVolumeArray(candles) : { volumes: [0], source: 'TICK_VOLUME' as const };
+      const bid = Number(item.bid ?? 0);
+      const ask = Number(item.ask ?? 0);
+      const digits = Number(item.digits ?? 5);
+      const point = Math.pow(10, -digits);
+      const spread = point > 0 ? Math.round((ask - bid) / point) : 0;
+
+      let changePct = prev?.changePct ?? 0;
+      if (candles.length >= 2) {
+        const ref = candles[0].open;
+        const last = candles[candles.length - 1].close;
+        changePct = ref > 0 ? Number((((last - ref) / ref) * 100).toFixed(3)) : 0;
+      }
+
+      await upsertSymbol({
+        symbol: symName,
+        baseSymbol: symName.replace(/[^A-Za-z0-9]/g, '').slice(0, 6),
+        category: categorizeSymbol(symName, String(item.path || '')),
+        description: String(item.description || symName),
+        bid,
+        ask,
+        spread,
+        digits,
+        volumeMin: Number(item.volumeMin ?? 0.01),
+        volumeMax: Number(item.volumeMax ?? 100),
+        volumeStep: Number(item.volumeStep ?? 0.01),
+        tickSize: Number(item.tickSize ?? point),
+        tickValue: Number(item.tickValue ?? 1),
+        changePct,
+        trend: prev?.trend ?? 'NEUTRAL',
+        volume: volumes[volumes.length - 1] ?? 0,
+        volumeSource: source,
+        volatility: prev?.volatility ?? 0,
+        signal: prev?.signal ?? 'NONE',
+        aiScore: prev?.aiScore ?? 0,
+        analysisStatus: prev?.analysisStatus ?? 'Sincronizado via MT5',
+        isFavorite: prev?.isFavorite ?? false,
+        aiEnabled: prev?.aiEnabled ?? false,
+        customLot: prev?.customLot ?? null,
+        updatedAt: nowIso,
+      });
     }
 
-    const { volumes, source } = candles.length > 0 ? getVolumeArray(candles) : { volumes: [0], source: 'TICK_VOLUME' as const };
-    const bid = Number(item.bid ?? 0);
-    const ask = Number(item.ask ?? 0);
-    const digits = Number(item.digits ?? 5);
-    const point = Math.pow(10, -digits);
-    const spread = point > 0 ? Math.round((ask - bid) / point) : 0;
+    await broadcastSnapshot();
+    res.json({ ok: true, syncedCount: list.length });
+  } catch (err) {
+    next(err);
+  }
+});
 
-    let changePct = prev?.changePct ?? 0;
-    if (candles.length >= 2) {
-      const ref = candles[0].open;
-      const last = candles[candles.length - 1].close;
-      changePct = ref > 0 ? Number((((last - ref) / ref) * 100).toFixed(3)) : 0;
+app.get('/api/mt5/orders', requireMt5BridgeAuth, async (_req, res, next) => {
+  try {
+    const [state, rows] = await Promise.all([getAppState(), getPendingMt5Orders(10)]);
+    // Safety check: Never dispense REAL orders if realModeConfirmed is false
+    const safeRows = rows.filter((r) => {
+      if (r.mode === 'REAL' && !state.realModeConfirmed) return false;
+      return true;
+    });
+
+    res.json({ orders: safeRows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/mt5/confirmations', requireMt5BridgeAuth, async (req, res, next) => {
+  try {
+    const { orderId, success, ticket, executionPrice, retcode, message } = req.body || {};
+    const row = await getPendingMt5OrderById(String(orderId || ''));
+    if (!row) {
+      res.status(404).json({ error: 'Ordem não encontrada.' });
+      return;
     }
 
-    upsertSymbol({
-      symbol: symName,
-      baseSymbol: symName.replace(/[^A-Za-z0-9]/g, '').slice(0, 6),
-      category: categorizeSymbol(symName, String(item.path || '')),
-      description: String(item.description || symName),
-      bid,
-      ask,
-      spread,
-      digits,
-      volumeMin: Number(item.volumeMin ?? 0.01),
-      volumeMax: Number(item.volumeMax ?? 100),
-      volumeStep: Number(item.volumeStep ?? 0.01),
-      tickSize: Number(item.tickSize ?? point),
-      tickValue: Number(item.tickValue ?? 1),
-      changePct,
-      trend: prev?.trend ?? 'NEUTRAL',
-      volume: volumes[volumes.length - 1] ?? 0,
-      volumeSource: source,
-      volatility: prev?.volatility ?? 0,
-      signal: prev?.signal ?? 'NONE',
-      aiScore: prev?.aiScore ?? 0,
-      analysisStatus: prev?.analysisStatus ?? 'Sincronizado via MT5',
-      isFavorite: prev?.isFavorite ?? false,
-      aiEnabled: prev?.aiEnabled ?? false,
-      customLot: prev?.customLot ?? null,
-      updatedAt: nowIso,
-    });
-  }
+    const nowIso = new Date().toISOString();
+    const nextStatus = success ? 'CONFIRMED' : 'REJECTED';
+    await updatePendingMt5OrderStatus(row.id, nextStatus, Number(retcode ?? 0), String(message || ''));
 
-  broadcastSnapshot();
-  res.json({ ok: true, syncedCount: list.length });
+    if (success && (row.action_type === 'OPEN_BUY' || row.action_type === 'OPEN_SELL')) {
+      const newTicket = String(ticket || `MT5-${Date.now()}`);
+      await upsertOpenPosition({
+        ticket: newTicket,
+        symbol: String(row.symbol),
+        direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
+        lot: Number(row.lot ?? 0.01),
+        openPrice: Number(executionPrice ?? 0),
+        currentPrice: Number(executionPrice ?? 0),
+        sl: Number(row.sl ?? 0),
+        tp: Number(row.tp ?? 0),
+        profit: 0,
+        swap: 0,
+        commission: 0,
+        strategy: String(row.strategy || 'Confluência IA'),
+        aiScore: Number(row.ai_score ?? 0),
+        openTime: nowIso,
+        mode: String(row.mode) as ExecutionMode,
+        confirmedByMt5: true,
+      });
+      await insertAiLog({
+        id: `log_${crypto.randomUUID()}`,
+        timestamp: nowIso,
+        symbol: String(row.symbol),
+        direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
+        score: Number(row.ai_score ?? 0),
+        action: 'EXECUTED',
+        reason: `Ordem confirmada pelo MT5 (Ticket #${newTicket}, Preço ${executionPrice}, Retcode ${retcode}).`,
+        mode: String(row.mode) as ExecutionMode,
+        breakdown: [],
+      });
+    } else if (!success) {
+      await insertAiLog({
+        id: `log_${crypto.randomUUID()}`,
+        timestamp: nowIso,
+        symbol: String(row.symbol),
+        direction: (row.direction as 'BUY' | 'SELL') || 'NONE',
+        score: Number(row.ai_score ?? 0),
+        action: 'ORDER_FAILED',
+        reason: `MT5 rejeitou ordem (${retcode}): ${message || 'Erro desconhecido'}.`,
+        mode: String(row.mode) as ExecutionMode,
+        breakdown: [],
+      });
+    }
+
+    await broadcastSnapshot();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/mt5/orders', requireMt5BridgeAuth, (_req, res) => {
-  const state = getAppState();
-  // Safety check: Never dispense REAL orders if realModeConfirmed is false
-  const rows = db
-    .prepare("SELECT * FROM pending_mt5_orders WHERE status = 'PENDING_EA' ORDER BY created_at ASC LIMIT 10")
-    .all() as Record<string, unknown>[];
-
-  const safeRows = rows.filter((r) => {
-    if (r.mode === 'REAL' && !state.realModeConfirmed) return false;
-    return true;
-  });
-
-  res.json({ orders: safeRows });
-});
-
-app.post('/api/mt5/confirmations', requireMt5BridgeAuth, (req, res) => {
-  const { orderId, success, ticket, executionPrice, retcode, message } = req.body || {};
-  const row = db.prepare('SELECT * FROM pending_mt5_orders WHERE id = ?').get(String(orderId || '')) as
-    | Record<string, unknown>
-    | undefined;
-  if (!row) {
-    res.status(404).json({ error: 'Ordem não encontrada.' });
-    return;
-  }
-
-  const nowIso = new Date().toISOString();
-  const nextStatus = success ? 'CONFIRMED' : 'REJECTED';
-  db.prepare(
-    'UPDATE pending_mt5_orders SET status = ?, mt5_retcode = ?, mt5_message = ?, updated_at = ? WHERE id = ?'
-  ).run(nextStatus, Number(retcode ?? 0), String(message || ''), nowIso, row.id);
-
-  if (success && (row.action_type === 'OPEN_BUY' || row.action_type === 'OPEN_SELL')) {
-    const newTicket = String(ticket || `MT5-${Date.now()}`);
-    upsertOpenPosition({
-      ticket: newTicket,
-      symbol: String(row.symbol),
-      direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
-      lot: Number(row.lot ?? 0.01),
-      openPrice: Number(executionPrice ?? 0),
-      currentPrice: Number(executionPrice ?? 0),
-      sl: Number(row.sl ?? 0),
-      tp: Number(row.tp ?? 0),
-      profit: 0,
-      swap: 0,
-      commission: 0,
-      strategy: String(row.strategy || 'Confluência IA'),
-      aiScore: Number(row.ai_score ?? 0),
-      openTime: nowIso,
-      mode: String(row.mode) as ExecutionMode,
-      confirmedByMt5: true,
-    });
-    insertAiLog({
-      id: `log_${crypto.randomUUID()}`,
-      timestamp: nowIso,
-      symbol: String(row.symbol),
-      direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
-      score: Number(row.ai_score ?? 0),
-      action: 'EXECUTED',
-      reason: `Ordem confirmada pelo MT5 (Ticket #${newTicket}, Preço ${executionPrice}, Retcode ${retcode}).`,
-      mode: String(row.mode) as ExecutionMode,
-      breakdown: [],
-    });
-  } else if (!success) {
-    insertAiLog({
-      id: `log_${crypto.randomUUID()}`,
-      timestamp: nowIso,
-      symbol: String(row.symbol),
-      direction: (row.direction as 'BUY' | 'SELL') || 'NONE',
-      score: Number(row.ai_score ?? 0),
-      action: 'ORDER_FAILED',
-      reason: `MT5 rejeitou ordem (${retcode}): ${message || 'Erro desconhecido'}.`,
-      mode: String(row.mode) as ExecutionMode,
-      breakdown: [],
-    });
-  }
-
-  broadcastSnapshot();
-  res.json({ ok: true });
+// Express error handler for async routes
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Erro na requisição API:', err);
+  res.status(500).json({ error: err instanceof Error ? err.message : 'Erro interno do servidor.' });
 });
 
 // ============================================================================
 // WEBSOCKET UPGRADE HANDLER
 // ============================================================================
-server.on('upgrade', (request, socket, head) => {
+server.on('upgrade', async (request, socket, head) => {
   const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
   if (url.pathname === '/ws/client') {
     const token = url.searchParams.get('token');
@@ -1277,7 +1387,7 @@ server.on('upgrade', (request, socket, head) => {
   } else if (url.pathname === '/ws/mt5') {
     const authHeader = request.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : url.searchParams.get('token');
-    if (!verifyMt5BridgeToken(bearer)) {
+    if (!(await verifyMt5BridgeToken(bearer))) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -1290,8 +1400,12 @@ server.on('upgrade', (request, socket, head) => {
   }
 });
 
-clientWss.on('connection', (ws) => {
-  ws.send(JSON.stringify({ type: 'snapshot', data: buildSnapshot() }));
+clientWss.on('connection', async (ws) => {
+  try {
+    ws.send(JSON.stringify({ type: 'snapshot', data: await buildSnapshot() }));
+  } catch (err) {
+    console.error('Erro ao enviar snapshot inicial via WS:', err);
+  }
 });
 
 // ============================================================================
@@ -1299,6 +1413,8 @@ clientWss.on('connection', (ws) => {
 // ============================================================================
 async function startServer() {
   const PORT = 3000;
+
+  await initDatabase();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1313,11 +1429,16 @@ async function startServer() {
     });
   }
 
-  setInterval(() => {
+  let aiCycleRunning = false;
+  setInterval(async () => {
+    if (aiCycleRunning) return;
+    aiCycleRunning = true;
     try {
-      runAiCycle();
+      await runAiCycle();
     } catch (err) {
       console.error('Erro no ciclo da IA:', err);
+    } finally {
+      aiCycleRunning = false;
     }
   }, 2000);
 
@@ -1326,4 +1447,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Falha ao iniciar servidor:', err);
+  process.exit(1);
+});

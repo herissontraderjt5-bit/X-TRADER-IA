@@ -1,20 +1,9 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db } from './db.ts';
+import { claimAuthPasscode, getAuthConfig, updateBridgeToken } from './db.ts';
 
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
-
-interface AuthConfigRow {
-  admin_hash: string | null;
-  admin_salt: string | null;
-  mt5_bridge_token: string;
-  claimed_at: string | null;
-}
-
-function getAuthRow(): AuthConfigRow {
-  return db.prepare('SELECT admin_hash, admin_salt, mt5_bridge_token, claimed_at FROM auth_config WHERE id = 1').get() as AuthConfigRow;
-}
 
 function getEnvPasscode(): string {
   const raw = (process.env.MT5_OPERATOR_PASSCODE || '').trim();
@@ -35,16 +24,16 @@ function getEnvPasscode(): string {
   return raw;
 }
 
-export function isAuthConfigured(): { configured: boolean; usesEnvPasscode: boolean } {
+export async function isAuthConfigured(): Promise<{ configured: boolean; usesEnvPasscode: boolean }> {
   const envPass = getEnvPasscode();
   if (envPass.length > 0) {
     return { configured: true, usesEnvPasscode: true };
   }
-  const row = getAuthRow();
+  const row = await getAuthConfig();
   return { configured: Boolean(row.admin_hash && row.admin_salt), usesEnvPasscode: false };
 }
 
-export function claimFirstRunPasscode(passcode: string): { ok: boolean; error?: string } {
+export async function claimFirstRunPasscode(passcode: string): Promise<{ ok: boolean; error?: string }> {
   const envPass = getEnvPasscode();
   if (envPass.length > 0) {
     return { ok: false, error: 'A senha de acesso já é gerenciada por variável de ambiente no servidor.' };
@@ -52,32 +41,28 @@ export function claimFirstRunPasscode(passcode: string): { ok: boolean; error?: 
   if (!passcode || passcode.length < 6) {
     return { ok: false, error: 'A senha deve possuir no mínimo 6 caracteres.' };
   }
-  const row = getAuthRow();
+  const row = await getAuthConfig();
   if (row.admin_hash) {
     return { ok: false, error: 'A conta de operador já foi configurada anteriormente.' };
   }
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(passcode, salt, 64).toString('hex');
-  const result = db
-    .prepare(
-      'UPDATE auth_config SET admin_hash = ?, admin_salt = ?, claimed_at = ? WHERE id = 1 AND admin_hash IS NULL'
-    )
-    .run(hash, salt, new Date().toISOString());
+  const claimed = await claimAuthPasscode(hash, salt, new Date().toISOString());
 
-  if (result.changes === 0) {
+  if (!claimed) {
     return { ok: false, error: 'Configuração inicial já concluída.' };
   }
   return { ok: true };
 }
 
-export function verifyOperatorPasscode(passcode: string): boolean {
+export async function verifyOperatorPasscode(passcode: string): Promise<boolean> {
   const envPass = getEnvPasscode();
   if (envPass.length > 0) {
     const a = Buffer.from(passcode);
     const b = Buffer.from(envPass);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
-  const row = getAuthRow();
+  const row = await getAuthConfig();
   if (!row.admin_hash || !row.admin_salt) {
     return false;
   }
@@ -126,29 +111,30 @@ export function requireOperatorAuth(req: Request, res: Response, next: NextFunct
   next();
 }
 
-export function getBridgeToken(): string {
-  return getAuthRow().mt5_bridge_token;
+export async function getBridgeToken(): Promise<string> {
+  const row = await getAuthConfig();
+  return row.mt5_bridge_token;
 }
 
-export function rotateBridgeToken(): string {
+export async function rotateBridgeToken(): Promise<string> {
   const nextToken = `mt5_${crypto.randomBytes(24).toString('hex')}`;
-  db.prepare('UPDATE auth_config SET mt5_bridge_token = ? WHERE id = 1').run(nextToken);
+  await updateBridgeToken(nextToken);
   return nextToken;
 }
 
-export function verifyMt5BridgeToken(token: string | undefined | null): boolean {
+export async function verifyMt5BridgeToken(token: string | undefined | null): Promise<boolean> {
   if (!token) return false;
-  const stored = getBridgeToken();
+  const stored = await getBridgeToken();
   const a = Buffer.from(token.trim());
   const b = Buffer.from(stored);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-export function requireMt5BridgeAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireMt5BridgeAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const headerToken = typeof req.headers['x-mt5-token'] === 'string' ? req.headers['x-mt5-token'] : '';
-  if (!verifyMt5BridgeToken(bearer || headerToken)) {
+  if (!(await verifyMt5BridgeToken(bearer || headerToken))) {
     res.status(401).json({ error: 'Token de ponte MT5 inválido ou ausente.' });
     return;
   }
