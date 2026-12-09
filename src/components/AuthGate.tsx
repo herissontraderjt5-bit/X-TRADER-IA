@@ -42,9 +42,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Falha na autenticação.');
+      const text = await res.text();
+      let data: { error?: string; token?: string } = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        setError(`Erro do servidor (${res.status}). Verifique os logs e variáveis de ambiente.`);
+        return;
+      }
+      if (!res.ok || !data.token) {
+        setError(data.error || `Falha na autenticação (${res.status}).`);
         return;
       }
       onAuthenticated(data.token);
