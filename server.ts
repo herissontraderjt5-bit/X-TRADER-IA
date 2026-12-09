@@ -1,0 +1,1329 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  claimFirstRunPasscode,
+  getBridgeToken,
+  isAuthConfigured,
+  issueSessionToken,
+  requireMt5BridgeAuth,
+  requireOperatorAuth,
+  rotateBridgeToken,
+  verifyMt5BridgeToken,
+  verifyOperatorPasscode,
+  verifySessionToken,
+} from './server/auth.ts';
+import { evaluateConfluence } from './server/aiEngine.ts';
+import {
+  generateHistoricalCandles,
+  runBacktestSimulation,
+  SANDBOX_SIM_SEEDS,
+} from './server/backtester.ts';
+import {
+  categorizeSymbol,
+  db,
+  deleteOpenPosition,
+  getAiLogs,
+  getAppState,
+  getOpenPositions,
+  getProfiles,
+  getRiskConfig,
+  getStrategies,
+  getSymbols,
+  getTradeHistory,
+  initDatabase,
+  insertAiLog,
+  insertClosedTrade,
+  saveProfile,
+  saveRiskConfig,
+  saveStrategy,
+  updateAppState,
+  updateSymbolPreferences,
+  upsertOpenPosition,
+  upsertSymbol,
+} from './server/db.ts';
+import { atr, getVolumeArray } from './server/indicators.ts';
+import { evaluateRiskGate, getPipSize } from './server/riskManager.ts';
+import type {
+  AccountMetrics,
+  AIStatus,
+  Candle,
+  ClosedTrade,
+  ConfluenceAnalysis,
+  ExecutionMode,
+  MT5ConnectionStatus,
+  OpenPosition,
+  RiskConfig,
+  StrategyConfig,
+  SymbolInfo,
+  TerminalSnapshot,
+  Timeframe,
+} from './src/types/trading.ts';
+
+initDatabase();
+
+const app = express();
+app.use(express.json({ limit: '6mb' }));
+
+const server = http.createServer(app);
+const clientWss = new WebSocketServer({ noServer: true });
+const mt5Wss = new WebSocketServer({ noServer: true });
+
+// In-memory live telemetry & candle buffers (populated by MT5 EA or explicit Sandbox Simulator)
+const candleStore = new Map<string, Candle[]>();
+const latestConfluences: Record<string, ConfluenceAnalysis> = {};
+const enteredRegions = new Set<string>();
+
+let simBalance = 500.0;
+let simTickCounter = 0;
+
+let liveMt5Account: AccountMetrics = {
+  balance: 0,
+  equity: 0,
+  freeMargin: 0,
+  marginUsed: 0,
+  marginLevel: 0,
+  dailyPnL: 0,
+  totalTrades: 0,
+  wins: 0,
+  losses: 0,
+  winRate: 0,
+  cumulativePnL: 0,
+  consecutiveLosses: 0,
+  dailyTradeCount: 0,
+  brokerName: 'Aguardando EA MetaTrader 5',
+  accountNumber: '—',
+  currency: 'USD',
+  leverage: 0,
+  tradeAllowed: false,
+  mt5TradeMode: 'UNKNOWN',
+  lastHeartbeatAt: null,
+};
+
+function isMt5Connected(): boolean {
+  if (!liveMt5Account.lastHeartbeatAt) return false;
+  const ageMs = Date.now() - new Date(liveMt5Account.lastHeartbeatAt).getTime();
+  return ageMs < 15000;
+}
+
+function getConnectionStatus(mode: ExecutionMode): MT5ConnectionStatus {
+  if (mode === 'SIMULATION') return 'SIMULATION_ACTIVE';
+  return isMt5Connected() ? 'CONNECTED_EA' : 'DISCONNECTED';
+}
+
+function computeStatsFromHistory(mode: ExecutionMode): {
+  dailyPnL: number;
+  dailyTradeCount: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  cumulativePnL: number;
+  consecutiveLosses: number;
+} {
+  const history = getTradeHistory(500).filter((t) =>
+    mode === 'SIMULATION' ? t.mode === 'SIMULATION' : t.mode !== 'SIMULATION' && t.mode !== 'BACKTEST'
+  );
+  const today = new Date().toISOString().slice(0, 10);
+  const todayTrades = history.filter((t) => t.closeTime.slice(0, 10) === today);
+  const dailyPnL = Number(todayTrades.reduce((sum, t) => sum + t.profit, 0).toFixed(2));
+  const cumulativePnL = Number(history.reduce((sum, t) => sum + t.profit, 0).toFixed(2));
+  const wins = history.filter((t) => t.outcome === 'WIN').length;
+  const losses = history.length - wins;
+  const winRate = history.length > 0 ? Number(((wins / history.length) * 100).toFixed(1)) : 0;
+
+  let consecutiveLosses = 0;
+  for (const t of todayTrades) {
+    if (t.outcome === 'LOSS') consecutiveLosses += 1;
+    else break;
+  }
+
+  return {
+    dailyPnL,
+    dailyTradeCount: todayTrades.length,
+    totalTrades: history.length,
+    wins,
+    losses,
+    winRate,
+    cumulativePnL,
+    consecutiveLosses,
+  };
+}
+
+function getEffectiveAccount(mode: ExecutionMode): AccountMetrics {
+  const stats = computeStatsFromHistory(mode);
+  const positions = getOpenPositions(mode);
+  const floating = Number(positions.reduce((s, p) => s + p.profit, 0).toFixed(2));
+
+  if (mode === 'SIMULATION') {
+    const usedMargin = Number(
+      positions.reduce((s, p) => s + p.lot * 1000 * 0.25, 0).toFixed(2)
+    );
+    const equity = Number((simBalance + floating).toFixed(2));
+    const freeMargin = Number(Math.max(0, equity - usedMargin).toFixed(2));
+    const marginLevel = usedMargin > 0 ? Number(((equity / usedMargin) * 100).toFixed(1)) : 0;
+    return {
+      balance: Number(simBalance.toFixed(2)),
+      equity,
+      freeMargin,
+      marginUsed: usedMargin,
+      marginLevel,
+      dailyPnL: Number((stats.dailyPnL + floating).toFixed(2)),
+      totalTrades: stats.totalTrades,
+      wins: stats.wins,
+      losses: stats.losses,
+      winRate: stats.winRate,
+      cumulativePnL: stats.cumulativePnL,
+      consecutiveLosses: stats.consecutiveLosses,
+      dailyTradeCount: stats.dailyTradeCount,
+      brokerName: 'Simulador Sandbox Local (Dados Sintéticos)',
+      accountNumber: 'SIM-500',
+      currency: 'USD',
+      leverage: 100,
+      tradeAllowed: true,
+      mt5TradeMode: 'DEMO',
+      lastHeartbeatAt: new Date().toISOString(),
+    };
+  }
+
+  // Real/Demo MT5 telemetry
+  const connected = isMt5Connected();
+  return {
+    ...liveMt5Account,
+    dailyPnL: Number((stats.dailyPnL + floating).toFixed(2)),
+    totalTrades: stats.totalTrades,
+    wins: stats.wins,
+    losses: stats.losses,
+    winRate: stats.winRate,
+    cumulativePnL: stats.cumulativePnL,
+    consecutiveLosses: stats.consecutiveLosses,
+    dailyTradeCount: stats.dailyTradeCount,
+    tradeAllowed: connected ? liveMt5Account.tradeAllowed : false,
+  };
+}
+
+function buildSnapshot(): TerminalSnapshot {
+  const appState = getAppState();
+  const connectionStatus = getConnectionStatus(appState.executionMode);
+  const account = getEffectiveAccount(appState.executionMode);
+  const allSymbols = getSymbols();
+  const visibleSymbols =
+    appState.executionMode === 'SIMULATION'
+      ? allSymbols
+      : allSymbols.filter((s) => !s.description.includes('(Simulação)'));
+
+  return {
+    aiStatus: appState.aiStatus,
+    aiStatusReason: appState.aiStatusReason,
+    executionMode: appState.executionMode,
+    realModeConfirmed: appState.realModeConfirmed,
+    connectionStatus,
+    activeProfileName: appState.activeProfileName,
+    account,
+    riskConfig: getRiskConfig(),
+    strategies: getStrategies(),
+    profiles: getProfiles(),
+    symbols: visibleSymbols,
+    openPositions: getOpenPositions(appState.executionMode),
+    tradeHistory: getTradeHistory(200),
+    aiLogs: getAiLogs(100),
+    latestConfluences: { ...latestConfluences },
+    serverTime: new Date().toISOString(),
+  };
+}
+
+function broadcastSnapshot(): void {
+  if (clientWss.clients.size === 0) return;
+  const payload = JSON.stringify({ type: 'snapshot', data: buildSnapshot() });
+  for (const client of clientWss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+function ensureSimulationMarketSeeded(): void {
+  const existing = getSymbols();
+  if (existing.some((s) => SANDBOX_SIM_SEEDS.some((seed) => seed.symbol === s.symbol))) {
+    // Ensure candleStore has candles for simulation symbols
+    for (const seed of SANDBOX_SIM_SEEDS) {
+      if (!candleStore.has(seed.symbol)) {
+        candleStore.set(seed.symbol, generateHistoricalCandles(seed.basePrice, seed.digits, 140, 900));
+      }
+    }
+    return;
+  }
+
+  const now = new Date().toISOString();
+  for (const seed of SANDBOX_SIM_SEEDS) {
+    const candles = generateHistoricalCandles(seed.basePrice, seed.digits, 140, 900);
+    candleStore.set(seed.symbol, candles);
+    const last = candles[candles.length - 1];
+    const spread = seed.tickSize * 12;
+    upsertSymbol({
+      symbol: seed.symbol,
+      baseSymbol: seed.symbol,
+      category: seed.category,
+      description: seed.description,
+      bid: last.close,
+      ask: Number((last.close + spread).toFixed(seed.digits)),
+      spread: 12,
+      digits: seed.digits,
+      volumeMin: seed.volumeMin,
+      volumeMax: seed.volumeMax,
+      volumeStep: seed.volumeStep,
+      tickSize: seed.tickSize,
+      tickValue: seed.tickValue,
+      changePct: 0,
+      trend: 'NEUTRAL',
+      volume: last.tickVolume,
+      volumeSource: 'TICK_VOLUME',
+      volatility: 0.1,
+      signal: 'NONE',
+      aiScore: 0,
+      analysisStatus: 'Aguardando análise',
+      isFavorite: ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD'].includes(seed.symbol),
+      aiEnabled: ['EURUSD', 'XAUUSD', 'BTCUSD'].includes(seed.symbol),
+      customLot: null,
+      updatedAt: now,
+    });
+  }
+}
+
+function advanceSimulationTick(): void {
+  ensureSimulationMarketSeeded();
+  simTickCounter += 1;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const allSymbols = getSymbols();
+
+  for (const sym of allSymbols) {
+    const seed = SANDBOX_SIM_SEEDS.find((s) => s.symbol === sym.symbol);
+    if (!seed) continue;
+
+    let candles = candleStore.get(sym.symbol);
+    if (!candles || candles.length < 60) {
+      candles = generateHistoricalCandles(seed.basePrice, seed.digits, 140, 900);
+      candleStore.set(sym.symbol, candles);
+    }
+
+    const lastCandle = candles[candles.length - 1];
+    const stepSize = seed.basePrice * 0.00065;
+    const wave =
+      Math.sin((simTickCounter + sym.symbol.charCodeAt(0)) * 0.45) * stepSize +
+      Math.cos(simTickCounter * 0.19) * stepSize * 0.6;
+    const nextPrice = Number(Math.max(seed.basePrice * 0.6, lastCandle.close + wave).toFixed(sym.digits));
+
+    // Append a new 15m bar every 6 ticks for active pattern transitions in sandbox
+    if (simTickCounter % 6 === 0) {
+      candles.push({
+        time: nowSec,
+        open: lastCandle.close,
+        high: Number((Math.max(lastCandle.close, nextPrice) + stepSize * 0.3).toFixed(sym.digits)),
+        low: Number((Math.min(lastCandle.close, nextPrice) - stepSize * 0.3).toFixed(sym.digits)),
+        close: nextPrice,
+        tickVolume: Math.round(500 + Math.abs(Math.sin(simTickCounter * 0.9)) * 1200),
+        realVolume: 0,
+      });
+      if (candles.length > 200) candles.shift();
+    } else {
+      lastCandle.close = nextPrice;
+      lastCandle.high = Number(Math.max(lastCandle.high, nextPrice).toFixed(sym.digits));
+      lastCandle.low = Number(Math.min(lastCandle.low, nextPrice).toFixed(sym.digits));
+      lastCandle.tickVolume += Math.round(45 + Math.abs(Math.sin(simTickCounter)) * 90);
+    }
+
+    const spreadVal = sym.tickSize * 12;
+    const prevClose = candles[Math.max(0, candles.length - 20)].close;
+    const changePct = prevClose > 0 ? Number((((nextPrice - prevClose) / prevClose) * 100).toFixed(3)) : 0;
+
+    upsertSymbol({
+      ...sym,
+      bid: nextPrice,
+      ask: Number((nextPrice + spreadVal).toFixed(sym.digits)),
+      changePct,
+      volume: candles[candles.length - 1].tickVolume,
+      volumeSource: 'TICK_VOLUME',
+      updatedAt: nowIso,
+    });
+  }
+
+  // Update simulation open positions PnL + SL/TP/Trailing/Break-even
+  const risk = getRiskConfig();
+  const simPositions = getOpenPositions('SIMULATION');
+  const updatedSymbolsMap = new Map(getSymbols().map((s) => [s.symbol, s]));
+
+  for (const pos of simPositions) {
+    const sym = updatedSymbolsMap.get(pos.symbol);
+    if (!sym) continue;
+    const pipSize = getPipSize(sym);
+    const curPrice = pos.direction === 'BUY' ? sym.bid : sym.ask;
+    const pips =
+      pos.direction === 'BUY' ? (curPrice - pos.openPrice) / pipSize : (pos.openPrice - curPrice) / pipSize;
+    const pipValue = sym.category === 'CRYPTO' ? 1 : 10;
+    const profit = Number((pips * pipValue * pos.lot).toFixed(2));
+
+    let nextSl = pos.sl;
+    // Break-even
+    if (risk.breakEvenPips > 0 && pips >= risk.breakEvenPips) {
+      if (pos.direction === 'BUY' && nextSl < pos.openPrice) nextSl = pos.openPrice;
+      if (pos.direction === 'SELL' && nextSl > pos.openPrice) nextSl = pos.openPrice;
+    }
+    // Trailing Stop
+    if (risk.trailingStopPips > 0 && pips > risk.trailingStopPips) {
+      const trailDist = risk.trailingStopPips * pipSize;
+      if (pos.direction === 'BUY') {
+        const cand = Number((curPrice - trailDist).toFixed(sym.digits));
+        if (cand > nextSl) nextSl = cand;
+      } else {
+        const cand = Number((curPrice + trailDist).toFixed(sym.digits));
+        if (cand < nextSl) nextSl = cand;
+      }
+    }
+
+    const hitSl = pos.direction === 'BUY' ? curPrice <= nextSl : curPrice >= nextSl;
+    const hitTp = pos.direction === 'BUY' ? curPrice >= pos.tp : curPrice <= pos.tp;
+
+    if (hitSl || hitTp) {
+      const closePrice = hitTp ? pos.tp : nextSl;
+      const finalPips =
+        pos.direction === 'BUY' ? (closePrice - pos.openPrice) / pipSize : (pos.openPrice - closePrice) / pipSize;
+      const finalProfit = Number((finalPips * pipValue * pos.lot).toFixed(2));
+      simBalance = Number((simBalance + finalProfit).toFixed(2));
+      deleteOpenPosition(pos.ticket);
+      insertClosedTrade({
+        id: `sim_close_${pos.ticket}_${Date.now()}`,
+        ticket: pos.ticket,
+        symbol: pos.symbol,
+        direction: pos.direction,
+        lot: pos.lot,
+        openPrice: pos.openPrice,
+        closePrice,
+        sl: nextSl,
+        tp: pos.tp,
+        strategy: pos.strategy,
+        aiScore: pos.aiScore,
+        openTime: pos.openTime,
+        closeTime: nowIso,
+        profit: finalProfit,
+        outcome: finalProfit >= 0 ? 'WIN' : 'LOSS',
+        mode: 'SIMULATION',
+      });
+    } else {
+      upsertOpenPosition({
+        ...pos,
+        currentPrice: curPrice,
+        sl: nextSl,
+        profit,
+      });
+    }
+  }
+}
+
+function runAiCycle(): void {
+  const appState = getAppState();
+  const mode = appState.executionMode;
+
+  if (mode === 'SIMULATION') {
+    advanceSimulationTick();
+  }
+
+  // Connection integrity watch for DEMO/REAL
+  if ((mode === 'DEMO' || mode === 'REAL') && !isMt5Connected()) {
+    if (appState.aiStatus === 'ANALYZING' || appState.aiStatus === 'TRADING') {
+      updateAppState({
+        aiStatus: 'CONNECTION_ERROR',
+        aiStatusReason: 'Conexão com o MetaTrader 5 perdida. Novas entradas bloqueadas.',
+      });
+    }
+    broadcastSnapshot();
+    return;
+  }
+
+  // If connection recovered from CONNECTION_ERROR
+  if ((mode === 'DEMO' || mode === 'REAL') && isMt5Connected() && appState.aiStatus === 'CONNECTION_ERROR') {
+    updateAppState({
+      aiStatus: 'PAUSED',
+      aiStatusReason: 'Conexão MT5 restabelecida. Retome a IA quando estiver pronto.',
+    });
+  }
+
+  const risk = getRiskConfig();
+  const strategies = getStrategies();
+  const symbols = getSymbols();
+  const account = getEffectiveAccount(mode);
+  const openPositions = getOpenPositions(mode);
+
+  const isAiActive = appState.aiStatus === 'ANALYZING' || appState.aiStatus === 'TRADING';
+
+  for (const sym of symbols) {
+    if (mode !== 'SIMULATION' && sym.description.includes('(Simulação)')) continue;
+    const candles = candleStore.get(sym.symbol);
+    if (!candles || candles.length < 30) continue;
+
+    const confluence = evaluateConfluence(sym.symbol, risk.primaryTimeframe, candles, strategies, risk);
+    latestConfluences[sym.symbol] = confluence;
+
+    const atrArr = atr(candles, 14);
+    const curAtr = Number.isFinite(atrArr[atrArr.length - 1]) ? atrArr[atrArr.length - 1] : 0;
+    const relVol = sym.bid > 0 ? Number(((curAtr / sym.bid) * 100).toFixed(3)) : 0;
+    const { volumes, source } = getVolumeArray(candles);
+
+    let analysisStatus = 'Monitorando';
+    if (!sym.aiEnabled) {
+      analysisStatus = 'Não autorizado';
+    } else if (confluence.meetsMinimumScore) {
+      analysisStatus = `Sinal ${confluence.direction} (${confluence.score}/100)`;
+    } else if (confluence.score > 0) {
+      analysisStatus = `Aguardando confluência (${confluence.score}/${risk.minAiScore})`;
+    }
+
+    upsertSymbol({
+      ...sym,
+      trend: confluence.trend,
+      volatility: relVol,
+      volume: volumes[volumes.length - 1] ?? sym.volume,
+      volumeSource: source,
+      signal: confluence.meetsMinimumScore ? confluence.direction : 'NONE',
+      aiScore: confluence.score,
+      analysisStatus,
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (!isAiActive || !sym.aiEnabled) continue;
+
+    // Evaluate only when minimum confluence is reached (or when daily limits trigger)
+    const dailyLimitCrossed =
+      (risk.dailyStopLossMoney > 0 && account.dailyPnL <= -Math.abs(risk.dailyStopLossMoney)) ||
+      (risk.dailyTakeProfitMoney > 0 && account.dailyPnL >= risk.dailyTakeProfitMoney) ||
+      (risk.maxDailyTrades > 0 && account.dailyTradeCount >= risk.maxDailyTrades) ||
+      (risk.maxConsecutiveLosses > 0 && account.consecutiveLosses >= risk.maxConsecutiveLosses);
+
+    if (!confluence.meetsMinimumScore && !dailyLimitCrossed) continue;
+
+    const riskGate = evaluateRiskGate({
+      mode,
+      realModeConfirmed: appState.realModeConfirmed,
+      connectionOk: getConnectionStatus(mode) !== 'DISCONNECTED',
+      aiStatus: appState.aiStatus,
+      account,
+      risk,
+      symbol: sym,
+      confluence,
+      openPositions,
+      alreadyEnteredRegions: enteredRegions,
+    });
+
+    if (!riskGate.allowed) {
+      if (riskGate.triggeredDailyLimit && riskGate.nextAiStatus) {
+        updateAppState({
+          aiStatus: riskGate.nextAiStatus,
+          aiStatusReason: riskGate.reason,
+          dailyLockDate: new Date().toISOString().slice(0, 10),
+        });
+        insertAiLog({
+          id: `log_${crypto.randomUUID()}`,
+          timestamp: new Date().toISOString(),
+          symbol: sym.symbol,
+          direction: confluence.direction,
+          score: confluence.score,
+          action: 'BLOCKED_RISK',
+          reason: riskGate.reason,
+          mode,
+          breakdown: confluence.checks,
+        });
+        break;
+      }
+
+      if (confluence.meetsMinimumScore) {
+        const logAction = riskGate.reason.includes('duplicada') || riskGate.reason.includes('região')
+          ? 'BLOCKED_DUPLICATE'
+          : 'BLOCKED_RISK';
+        insertAiLog({
+          id: `log_${crypto.randomUUID()}`,
+          timestamp: new Date().toISOString(),
+          symbol: sym.symbol,
+          direction: confluence.direction,
+          score: confluence.score,
+          action: logAction,
+          reason: riskGate.reason,
+          mode,
+          breakdown: confluence.checks,
+        });
+      }
+      continue;
+    }
+
+    // Approved for execution!
+    const topStrat =
+      confluence.checks
+        .filter((c) => c.status === 'CONFIRMED' && c.direction === confluence.direction)
+        .sort((a, b) => b.scoreContribution - a.scoreContribution)[0]?.strategyName || 'Confluência IA';
+
+    enteredRegions.add(confluence.regionKey);
+
+    if (mode === 'SIMULATION') {
+      const ticket = `SIM-${Math.floor(100000 + Math.random() * 899999)}`;
+      const entryPrice = confluence.direction === 'BUY' ? sym.ask : sym.bid;
+      upsertOpenPosition({
+        ticket,
+        symbol: sym.symbol,
+        direction: confluence.direction as 'BUY' | 'SELL',
+        lot: riskGate.normalizedLot,
+        openPrice: entryPrice,
+        currentPrice: entryPrice,
+        sl: riskGate.slPrice,
+        tp: riskGate.tpPrice,
+        profit: 0,
+        swap: 0,
+        commission: 0,
+        strategy: topStrat,
+        aiScore: confluence.score,
+        openTime: new Date().toISOString(),
+        mode: 'SIMULATION',
+        confirmedByMt5: true,
+      });
+      updateAppState({ aiStatus: 'TRADING', aiStatusReason: `Operando em ${sym.symbol} (${confluence.direction})` });
+      insertAiLog({
+        id: `log_${crypto.randomUUID()}`,
+        timestamp: new Date().toISOString(),
+        symbol: sym.symbol,
+        direction: confluence.direction,
+        score: confluence.score,
+        action: 'EXECUTED',
+        reason: `Ordem simulada executada: ${confluence.direction} ${riskGate.normalizedLot} lote em ${entryPrice}.`,
+        mode: 'SIMULATION',
+        breakdown: confluence.checks,
+      });
+    } else if (mode === 'DEMO' || mode === 'REAL') {
+      // Never mark executed until MT5 confirms! Queue for EA execution.
+      const existingPending = db
+        .prepare("SELECT id FROM pending_mt5_orders WHERE symbol = ? AND status = 'PENDING_EA'")
+        .get(sym.symbol);
+      if (!existingPending) {
+        const orderId = `ord_${crypto.randomUUID()}`;
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO pending_mt5_orders (
+            id, action_type, symbol, direction, lot, sl, tp, ticket, strategy, ai_score, mode, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING_EA', ?, ?)`
+        ).run(
+          orderId,
+          confluence.direction === 'BUY' ? 'OPEN_BUY' : 'OPEN_SELL',
+          sym.symbol,
+          confluence.direction,
+          riskGate.normalizedLot,
+          riskGate.slPrice,
+          riskGate.tpPrice,
+          topStrat,
+          confluence.score,
+          mode,
+          nowIso,
+          nowIso
+        );
+        updateAppState({
+          aiStatus: 'TRADING',
+          aiStatusReason: `Ordem enviada ao MT5 (${sym.symbol} ${confluence.direction}) aguardando confirmação.`,
+        });
+        insertAiLog({
+          id: `log_${crypto.randomUUID()}`,
+          timestamp: nowIso,
+          symbol: sym.symbol,
+          direction: confluence.direction,
+          score: confluence.score,
+          action: 'QUEUED_MT5',
+          reason: `Ordem enfileirada para o EA MT5 (${confluence.direction} ${riskGate.normalizedLot} lotes, SL ${riskGate.slPrice}, TP ${riskGate.tpPrice}).`,
+          mode,
+          breakdown: confluence.checks,
+        });
+      }
+    }
+  }
+
+  broadcastSnapshot();
+}
+
+// ============================================================================
+// AUTHENTICATION ROUTES
+// ============================================================================
+app.get('/api/auth/status', (_req, res) => {
+  res.json(isAuthConfigured());
+});
+
+app.post('/api/auth/claim', (req, res) => {
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  const result = claimFirstRunPasscode(passcode);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  const token = issueSessionToken();
+  res.json({ token });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  if (!verifyOperatorPasscode(passcode)) {
+    res.status(401).json({ error: 'Senha inválida.' });
+    return;
+  }
+  const token = issueSessionToken();
+  res.json({ token });
+});
+
+// ============================================================================
+// OPERATOR TERMINAL ROUTES (Authenticated)
+// ============================================================================
+app.get('/api/terminal/snapshot', requireOperatorAuth, (_req, res) => {
+  const appState = getAppState();
+  if (appState.executionMode === 'SIMULATION') {
+    ensureSimulationMarketSeeded();
+  }
+  res.json(buildSnapshot());
+});
+
+app.get('/api/terminal/candles/:symbol', requireOperatorAuth, (req, res) => {
+  const symbol = String(req.params.symbol || '').trim();
+  const appState = getAppState();
+  if (appState.executionMode === 'SIMULATION' && !candleStore.has(symbol)) {
+    ensureSimulationMarketSeeded();
+  }
+  const candles = candleStore.get(symbol) || [];
+  res.json({
+    symbol,
+    candles,
+    confluence: latestConfluences[symbol] || null,
+  });
+});
+
+app.post('/api/ai/control', requireOperatorAuth, (req, res) => {
+  const action = String(req.body?.action || '').toUpperCase();
+  const state = getAppState();
+  const mode = state.executionMode;
+
+  if (action === 'PAUSE') {
+    updateAppState({
+      aiStatus: 'PAUSED',
+      aiStatusReason: 'IA pausada manualmente. Posições abertas permanecem protegidas pelos stops.',
+    });
+  } else if (action === 'STOP') {
+    updateAppState({
+      aiStatus: 'DISABLED',
+      aiStatusReason: null,
+    });
+  } else if (action === 'START') {
+    if ((mode === 'DEMO' || mode === 'REAL') && !isMt5Connected()) {
+      updateAppState({
+        aiStatus: 'CONNECTION_ERROR',
+        aiStatusReason: 'Conecte o Expert Advisor no MetaTrader 5 ou selecione o Modo Simulação para testar.',
+      });
+      res.status(409).json({
+        error: 'MetaTrader 5 não conectado. Conecte o EA ou altere para Modo Simulação.',
+        snapshot: buildSnapshot(),
+      });
+      return;
+    }
+    if (mode === 'REAL' && !state.realModeConfirmed) {
+      res.status(403).json({ error: 'Confirme explicitamente o Modo REAL antes de iniciar a IA em conta real.' });
+      return;
+    }
+    enteredRegions.clear();
+    updateAppState({
+      aiStatus: 'ANALYZING',
+      aiStatusReason: 'Monitorando ativos autorizados e avaliando confluência.',
+    });
+  } else {
+    res.status(400).json({ error: 'Ação inválida.' });
+    return;
+  }
+
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.post('/api/mode', requireOperatorAuth, (req, res) => {
+  const nextMode = String(req.body?.mode || '').toUpperCase() as ExecutionMode;
+  const confirmReal = Boolean(req.body?.confirmReal);
+  if (!['DEMO', 'BACKTEST', 'SIMULATION', 'REAL'].includes(nextMode)) {
+    res.status(400).json({ error: 'Modo de execução inválido.' });
+    return;
+  }
+
+  if (nextMode === 'REAL' && !confirmReal) {
+    res.status(400).json({ error: 'Ativação do modo REAL requer confirmação explícita de risco financeiro.' });
+    return;
+  }
+
+  if (nextMode === 'SIMULATION') {
+    ensureSimulationMarketSeeded();
+  }
+
+  updateAppState({
+    executionMode: nextMode,
+    realModeConfirmed: nextMode === 'REAL' ? confirmReal : false,
+    aiStatus: 'PAUSED',
+    aiStatusReason: `Modo alterado para ${nextMode}. Revise o gerenciamento antes de iniciar a IA.`,
+  });
+
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.put('/api/risk-config', requireOperatorAuth, (req, res) => {
+  const incoming = req.body as Partial<RiskConfig>;
+  const current = getRiskConfig();
+  const next: RiskConfig = {
+    ...current,
+    ...incoming,
+    defaultLot: Math.max(0.01, Number(incoming.defaultLot ?? current.defaultLot)),
+    dailyStopLossMoney: Math.max(1, Number(incoming.dailyStopLossMoney ?? current.dailyStopLossMoney)),
+    dailyTakeProfitMoney: Math.max(1, Number(incoming.dailyTakeProfitMoney ?? current.dailyTakeProfitMoney)),
+    maxDailyTrades: Math.max(1, Math.round(Number(incoming.maxDailyTrades ?? current.maxDailyTrades))),
+    maxConsecutiveLosses: Math.max(1, Math.round(Number(incoming.maxConsecutiveLosses ?? current.maxConsecutiveLosses))),
+    maxRiskPerTradePct: Math.max(0.1, Math.min(25, Number(incoming.maxRiskPerTradePct ?? current.maxRiskPerTradePct))),
+    maxSimultaneousPositions: Math.max(
+      1,
+      Math.round(Number(incoming.maxSimultaneousPositions ?? current.maxSimultaneousPositions))
+    ),
+    minAiScore: Math.max(0, Math.min(100, Math.round(Number(incoming.minAiScore ?? current.minAiScore)))),
+  };
+
+  saveRiskConfig(next);
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.put('/api/strategies/:id', requireOperatorAuth, (req, res) => {
+  const id = String(req.params.id || '');
+  const strategies = getStrategies();
+  const found = strategies.find((s) => s.id === id);
+  if (!found) {
+    res.status(404).json({ error: 'Estratégia não encontrada.' });
+    return;
+  }
+  const updated: StrategyConfig = {
+    ...found,
+    ...req.body,
+    id: found.id,
+  };
+  saveStrategy(updated);
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.post('/api/profiles', requireOperatorAuth, (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  if (!name || name.length > 40) {
+    res.status(400).json({ error: 'Nome de perfil inválido.' });
+    return;
+  }
+  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  saveProfile({
+    id,
+    name,
+    description: description || 'Perfil personalizado de gerenciamento e IA.',
+    riskConfig: getRiskConfig(),
+    isSystem: false,
+  });
+  updateAppState({ activeProfileName: name });
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.post('/api/profiles/:id/apply', requireOperatorAuth, (req, res) => {
+  const id = String(req.params.id || '');
+  const profile = getProfiles().find((p) => p.id === id);
+  if (!profile) {
+    res.status(404).json({ error: 'Perfil não encontrado.' });
+    return;
+  }
+  saveRiskConfig(profile.riskConfig);
+  updateAppState({ activeProfileName: profile.name });
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.patch('/api/symbols/:symbol', requireOperatorAuth, (req, res) => {
+  const symbol = decodeURIComponent(String(req.params.symbol || ''));
+  const patch: Partial<Pick<SymbolInfo, 'isFavorite' | 'aiEnabled' | 'customLot'>> = {};
+  if (typeof req.body?.isFavorite === 'boolean') patch.isFavorite = req.body.isFavorite;
+  if (typeof req.body?.aiEnabled === 'boolean') patch.aiEnabled = req.body.aiEnabled;
+  if (req.body?.customLot === null || typeof req.body?.customLot === 'number') {
+    patch.customLot = req.body.customLot === null ? null : Math.max(0.01, Number(req.body.customLot));
+  }
+  updateSymbolPreferences(symbol, patch);
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.post('/api/positions/:ticket/close', requireOperatorAuth, (req, res) => {
+  const ticket = String(req.params.ticket || '');
+  const state = getAppState();
+  const pos = getOpenPositions(state.executionMode).find((p) => p.ticket === ticket);
+  if (!pos) {
+    res.status(404).json({ error: 'Posição não encontrada.' });
+    return;
+  }
+
+  if (state.executionMode === 'SIMULATION') {
+    simBalance = Number((simBalance + pos.profit).toFixed(2));
+    deleteOpenPosition(ticket);
+    insertClosedTrade({
+      id: `sim_manual_${ticket}_${Date.now()}`,
+      ticket: pos.ticket,
+      symbol: pos.symbol,
+      direction: pos.direction,
+      lot: pos.lot,
+      openPrice: pos.openPrice,
+      closePrice: pos.currentPrice,
+      sl: pos.sl,
+      tp: pos.tp,
+      strategy: pos.strategy,
+      aiScore: pos.aiScore,
+      openTime: pos.openTime,
+      closeTime: new Date().toISOString(),
+      profit: pos.profit,
+      outcome: pos.profit >= 0 ? 'WIN' : 'LOSS',
+      mode: 'SIMULATION',
+    });
+  } else {
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO pending_mt5_orders (
+        id, action_type, symbol, direction, lot, sl, tp, ticket, strategy, ai_score, mode, status, created_at, updated_at
+      ) VALUES (?, 'CLOSE_POSITION', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_EA', ?, ?)`
+    ).run(
+      `close_${crypto.randomUUID()}`,
+      pos.symbol,
+      pos.direction,
+      pos.lot,
+      pos.sl,
+      pos.tp,
+      pos.ticket,
+      pos.strategy,
+      pos.aiScore,
+      state.executionMode,
+      nowIso,
+      nowIso
+    );
+  }
+
+  const snap = buildSnapshot();
+  broadcastSnapshot();
+  res.json(snap);
+});
+
+app.post('/api/backtest/run', requireOperatorAuth, (req, res) => {
+  const symbolName = typeof req.body?.symbol === 'string' ? req.body.symbol : 'EURUSD';
+  const timeframe = (typeof req.body?.timeframe === 'string' ? req.body.timeframe : 'M15') as Timeframe;
+  const initialBalance = Math.max(50, Number(req.body?.initialBalance ?? 500));
+
+  ensureSimulationMarketSeeded();
+  const sym =
+    getSymbols().find((s) => s.symbol === symbolName) ||
+    getSymbols()[0];
+  const seed = SANDBOX_SIM_SEEDS.find((s) => s.symbol === sym.symbol) || SANDBOX_SIM_SEEDS[0];
+  const candles =
+    candleStore.get(sym.symbol) && candleStore.get(sym.symbol)!.length >= 160
+      ? candleStore.get(sym.symbol)!
+      : generateHistoricalCandles(seed.basePrice, seed.digits, 260, 900);
+
+  const result = runBacktestSimulation({
+    symbolInfo: sym,
+    timeframe,
+    candles,
+    strategies: getStrategies(),
+    riskConfig: getRiskConfig(),
+    initialBalance,
+  });
+
+  res.json(result);
+});
+
+let lastBridgeAttemptAt: string | null = null;
+let lastBridgeStatus: 'NO_REQUEST_YET' | 'CONNECTED' | 'AUTH_ERROR' = 'NO_REQUEST_YET';
+let lastBridgeNote = 'Nenhuma requisição do EA MT5 chegou a este servidor ainda.';
+
+app.get('/api/mt5/bridge-config', requireOperatorAuth, (req, res) => {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000');
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https');
+  const isAiStudioPreviewProxy = host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
+  res.json({
+    bridgeToken: getBridgeToken(),
+    serverUrl: `${proto}://${host}`,
+    eaDownloadUrl: '/mql5/AI_Trading_MT5_Bridge.mq5',
+    connectionStatus: getConnectionStatus(getAppState().executionMode),
+    lastHeartbeatAt: liveMt5Account.lastHeartbeatAt,
+    isAiStudioPreviewProxy,
+    lastBridgeAttemptAt,
+    lastBridgeStatus,
+    lastBridgeNote,
+  });
+});
+
+app.post('/api/mt5/rotate-token', requireOperatorAuth, (_req, res) => {
+  const token = rotateBridgeToken();
+  res.json({ bridgeToken: token });
+});
+
+app.get('/api/mt5/ea-source', requireOperatorAuth, (req, res) => {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+  const serverUrl = `${proto}://${host}`;
+  const bridgeToken = getBridgeToken();
+
+  const filePath = path.resolve(process.cwd(), 'public/mql5/AI_Trading_MT5_Bridge.mq5');
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const configuredSource = raw
+    .replace('https://YOUR_APP_URL', serverUrl)
+    .replace('COLE_SEU_TOKEN_AQUI', bridgeToken);
+
+  res.json({
+    filename: 'AI_Trading_MT5_Bridge.mq5',
+    content: configuredSource,
+  });
+});
+
+// ============================================================================
+// METATRADER 5 EXPERT ADVISOR BRIDGE ROUTES (Authenticated via Bridge Token)
+// ============================================================================
+app.use('/api/mt5', (req, res, next) => {
+  if (
+    req.path === '/bridge-config' ||
+    req.path === '/rotate-token' ||
+    req.path === '/ea-source'
+  ) {
+    next();
+    return;
+  }
+  lastBridgeAttemptAt = new Date().toISOString();
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const headerToken = typeof req.headers['x-mt5-token'] === 'string' ? req.headers['x-mt5-token'] : '';
+  if (!verifyMt5BridgeToken(bearer || headerToken)) {
+    lastBridgeStatus = 'AUTH_ERROR';
+    lastBridgeNote = `Requisição ${req.method} ${req.path} bloqueada: token de ponte MT5 inválido ou desatualizado.`;
+  } else {
+    lastBridgeStatus = 'CONNECTED';
+    lastBridgeNote = `Pacote autenticado recebido via ${req.method} ${req.path}.`;
+  }
+  next();
+});
+
+app.post('/api/mt5/heartbeat', requireMt5BridgeAuth, (req, res) => {
+  const b = req.body || {};
+  const tradeMode = b.tradeMode === 'REAL' ? 'REAL' : 'DEMO';
+
+  liveMt5Account = {
+    ...liveMt5Account,
+    balance: Number(b.balance ?? 0),
+    equity: Number(b.equity ?? 0),
+    marginUsed: Number(b.marginUsed ?? 0),
+    freeMargin: Number(b.freeMargin ?? 0),
+    marginLevel: Number(b.marginLevel ?? 0),
+    brokerName: String(b.brokerName || 'Corretora MT5'),
+    accountNumber: String(b.accountNumber || '—'),
+    currency: String(b.currency || 'USD'),
+    leverage: Number(b.leverage ?? 100),
+    tradeAllowed: Boolean(b.tradeAllowed),
+    mt5TradeMode: tradeMode,
+    lastHeartbeatAt: new Date().toISOString(),
+  };
+
+  // Sync open positions reported by MT5 (authoritative broker state)
+  if (Array.isArray(b.positions)) {
+    const appMode = tradeMode === 'REAL' ? 'REAL' : 'DEMO';
+    const currentDbTickets = new Set(getOpenPositions(appMode).map((p) => p.ticket));
+    const liveTickets = new Set<string>();
+
+    for (const p of b.positions) {
+      const ticket = String(p.ticket || '');
+      if (!ticket) continue;
+      liveTickets.add(ticket);
+      const existing = getOpenPositions(appMode).find((x) => x.ticket === ticket);
+      upsertOpenPosition({
+        ticket,
+        symbol: String(p.symbol || ''),
+        direction: p.direction === 'SELL' ? 'SELL' : 'BUY',
+        lot: Number(p.lot ?? 0.01),
+        openPrice: Number(p.openPrice ?? 0),
+        currentPrice: Number(p.currentPrice ?? 0),
+        sl: Number(p.sl ?? 0),
+        tp: Number(p.tp ?? 0),
+        profit: Number(p.profit ?? 0),
+        swap: Number(p.swap ?? 0),
+        commission: Number(p.commission ?? 0),
+        strategy: existing?.strategy || 'MetaTrader 5',
+        aiScore: existing?.aiScore || 0,
+        openTime: String(p.openTime || new Date().toISOString()),
+        mode: appMode,
+        confirmedByMt5: true,
+      });
+    }
+
+    // Move positions that were closed on MT5 (e.g. SL/TP hit on broker) to trade_history
+    for (const oldTicket of currentDbTickets) {
+      if (!liveTickets.has(oldTicket)) {
+        const closedPos = getOpenPositions(appMode).find((x) => x.ticket === oldTicket);
+        if (closedPos) {
+          deleteOpenPosition(oldTicket);
+          insertClosedTrade({
+            id: `mt5_closed_${oldTicket}_${Date.now()}`,
+            ticket: oldTicket,
+            symbol: closedPos.symbol,
+            direction: closedPos.direction,
+            lot: closedPos.lot,
+            openPrice: closedPos.openPrice,
+            closePrice: closedPos.currentPrice,
+            sl: closedPos.sl,
+            tp: closedPos.tp,
+            strategy: closedPos.strategy,
+            aiScore: closedPos.aiScore,
+            openTime: closedPos.openTime,
+            closeTime: new Date().toISOString(),
+            profit: closedPos.profit,
+            outcome: closedPos.profit >= 0 ? 'WIN' : 'LOSS',
+            mode: appMode,
+          });
+        }
+      }
+    }
+  }
+
+  broadcastSnapshot();
+  res.json({ ok: true, serverTime: new Date().toISOString() });
+});
+
+app.post('/api/mt5/symbols', requireMt5BridgeAuth, (req, res) => {
+  const list = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+  const nowIso = new Date().toISOString();
+  const existingMap = new Map(getSymbols().map((s) => [s.symbol, s]));
+
+  for (const item of list) {
+    const symName = String(item.symbol || '').trim();
+    if (!symName) continue;
+    const prev = existingMap.get(symName);
+    const candles: Candle[] = Array.isArray(item.candles)
+      ? item.candles.map((c: Record<string, unknown>) => ({
+          time: Number(c.time ?? 0),
+          open: Number(c.open ?? 0),
+          high: Number(c.high ?? 0),
+          low: Number(c.low ?? 0),
+          close: Number(c.close ?? 0),
+          tickVolume: Number(c.tickVolume ?? 0),
+          realVolume: Number(c.realVolume ?? 0),
+        }))
+      : [];
+
+    if (candles.length > 0) {
+      candleStore.set(symName, candles);
+    }
+
+    const { volumes, source } = candles.length > 0 ? getVolumeArray(candles) : { volumes: [0], source: 'TICK_VOLUME' as const };
+    const bid = Number(item.bid ?? 0);
+    const ask = Number(item.ask ?? 0);
+    const digits = Number(item.digits ?? 5);
+    const point = Math.pow(10, -digits);
+    const spread = point > 0 ? Math.round((ask - bid) / point) : 0;
+
+    let changePct = prev?.changePct ?? 0;
+    if (candles.length >= 2) {
+      const ref = candles[0].open;
+      const last = candles[candles.length - 1].close;
+      changePct = ref > 0 ? Number((((last - ref) / ref) * 100).toFixed(3)) : 0;
+    }
+
+    upsertSymbol({
+      symbol: symName,
+      baseSymbol: symName.replace(/[^A-Za-z0-9]/g, '').slice(0, 6),
+      category: categorizeSymbol(symName, String(item.path || '')),
+      description: String(item.description || symName),
+      bid,
+      ask,
+      spread,
+      digits,
+      volumeMin: Number(item.volumeMin ?? 0.01),
+      volumeMax: Number(item.volumeMax ?? 100),
+      volumeStep: Number(item.volumeStep ?? 0.01),
+      tickSize: Number(item.tickSize ?? point),
+      tickValue: Number(item.tickValue ?? 1),
+      changePct,
+      trend: prev?.trend ?? 'NEUTRAL',
+      volume: volumes[volumes.length - 1] ?? 0,
+      volumeSource: source,
+      volatility: prev?.volatility ?? 0,
+      signal: prev?.signal ?? 'NONE',
+      aiScore: prev?.aiScore ?? 0,
+      analysisStatus: prev?.analysisStatus ?? 'Sincronizado via MT5',
+      isFavorite: prev?.isFavorite ?? false,
+      aiEnabled: prev?.aiEnabled ?? false,
+      customLot: prev?.customLot ?? null,
+      updatedAt: nowIso,
+    });
+  }
+
+  broadcastSnapshot();
+  res.json({ ok: true, syncedCount: list.length });
+});
+
+app.get('/api/mt5/orders', requireMt5BridgeAuth, (_req, res) => {
+  const state = getAppState();
+  // Safety check: Never dispense REAL orders if realModeConfirmed is false
+  const rows = db
+    .prepare("SELECT * FROM pending_mt5_orders WHERE status = 'PENDING_EA' ORDER BY created_at ASC LIMIT 10")
+    .all() as Record<string, unknown>[];
+
+  const safeRows = rows.filter((r) => {
+    if (r.mode === 'REAL' && !state.realModeConfirmed) return false;
+    return true;
+  });
+
+  res.json({ orders: safeRows });
+});
+
+app.post('/api/mt5/confirmations', requireMt5BridgeAuth, (req, res) => {
+  const { orderId, success, ticket, executionPrice, retcode, message } = req.body || {};
+  const row = db.prepare('SELECT * FROM pending_mt5_orders WHERE id = ?').get(String(orderId || '')) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Ordem não encontrada.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextStatus = success ? 'CONFIRMED' : 'REJECTED';
+  db.prepare(
+    'UPDATE pending_mt5_orders SET status = ?, mt5_retcode = ?, mt5_message = ?, updated_at = ? WHERE id = ?'
+  ).run(nextStatus, Number(retcode ?? 0), String(message || ''), nowIso, row.id);
+
+  if (success && (row.action_type === 'OPEN_BUY' || row.action_type === 'OPEN_SELL')) {
+    const newTicket = String(ticket || `MT5-${Date.now()}`);
+    upsertOpenPosition({
+      ticket: newTicket,
+      symbol: String(row.symbol),
+      direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
+      lot: Number(row.lot ?? 0.01),
+      openPrice: Number(executionPrice ?? 0),
+      currentPrice: Number(executionPrice ?? 0),
+      sl: Number(row.sl ?? 0),
+      tp: Number(row.tp ?? 0),
+      profit: 0,
+      swap: 0,
+      commission: 0,
+      strategy: String(row.strategy || 'Confluência IA'),
+      aiScore: Number(row.ai_score ?? 0),
+      openTime: nowIso,
+      mode: String(row.mode) as ExecutionMode,
+      confirmedByMt5: true,
+    });
+    insertAiLog({
+      id: `log_${crypto.randomUUID()}`,
+      timestamp: nowIso,
+      symbol: String(row.symbol),
+      direction: row.action_type === 'OPEN_BUY' ? 'BUY' : 'SELL',
+      score: Number(row.ai_score ?? 0),
+      action: 'EXECUTED',
+      reason: `Ordem confirmada pelo MT5 (Ticket #${newTicket}, Preço ${executionPrice}, Retcode ${retcode}).`,
+      mode: String(row.mode) as ExecutionMode,
+      breakdown: [],
+    });
+  } else if (!success) {
+    insertAiLog({
+      id: `log_${crypto.randomUUID()}`,
+      timestamp: nowIso,
+      symbol: String(row.symbol),
+      direction: (row.direction as 'BUY' | 'SELL') || 'NONE',
+      score: Number(row.ai_score ?? 0),
+      action: 'ORDER_FAILED',
+      reason: `MT5 rejeitou ordem (${retcode}): ${message || 'Erro desconhecido'}.`,
+      mode: String(row.mode) as ExecutionMode,
+      breakdown: [],
+    });
+  }
+
+  broadcastSnapshot();
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// WEBSOCKET UPGRADE HANDLER
+// ============================================================================
+server.on('upgrade', (request, socket, head) => {
+  const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+  if (url.pathname === '/ws/client') {
+    const token = url.searchParams.get('token');
+    if (!verifySessionToken(token)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    clientWss.handleUpgrade(request, socket, head, (ws) => {
+      clientWss.emit('connection', ws, request);
+    });
+  } else if (url.pathname === '/ws/mt5') {
+    const authHeader = request.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : url.searchParams.get('token');
+    if (!verifyMt5BridgeToken(bearer)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    mt5Wss.handleUpgrade(request, socket, head, (ws) => {
+      mt5Wss.emit('connection', ws, request);
+    });
+  } else {
+    socket.destroy();
+  }
+});
+
+clientWss.on('connection', (ws) => {
+  ws.send(JSON.stringify({ type: 'snapshot', data: buildSnapshot() }));
+});
+
+// ============================================================================
+// START SERVER + VITE MIDDLEWARE + PERIODIC AI LOOP
+// ============================================================================
+async function startServer() {
+  const PORT = 3000;
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.resolve(process.cwd(), 'dist')));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(process.cwd(), 'dist/index.html'));
+    });
+  }
+
+  setInterval(() => {
+    try {
+      runAiCycle();
+    } catch (err) {
+      console.error('Erro no ciclo da IA:', err);
+    }
+  }, 2000);
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`AI Trading MT5 server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

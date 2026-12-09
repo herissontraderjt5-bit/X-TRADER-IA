@@ -1,0 +1,6 @@
+{
+  "name": "AI Trading MT5",
+  "description": "Plataforma profissional de trading automatizado com Inteligência Artificial, gestão de risco rigorosa e integração ao MetaTrader 5.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
