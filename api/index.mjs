@@ -2146,6 +2146,7 @@ async function ensureSimulationMarketSeeded() {
 }
 app.get("/api/auth/status", async (_req, res, next) => {
   try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.json(await isAuthConfigured());
   } catch (err) {
     next(err);

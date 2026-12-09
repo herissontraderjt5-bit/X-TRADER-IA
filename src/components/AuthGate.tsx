@@ -16,8 +16,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [forceLoginMode, setForceLoginMode] = useState(false);
 
-  const isClaimMode = !configured && !usesEnvPasscode;
+  const isClaimMode = !configured && !usesEnvPasscode && !forceLoginMode;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -51,7 +52,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         return;
       }
       if (!res.ok || !data.token) {
-        setError(data.error || `Falha na autenticação (${res.status}).`);
+        const msg = data.error || `Falha na autenticação (${res.status}).`;
+        if (isClaimMode && msg.toLowerCase().includes('configurada')) {
+          setForceLoginMode(true);
+          setConfirmPasscode('');
+          setError('Conta já configurada. Insira sua senha de operador para entrar.');
+          return;
+        }
+        setError(msg);
         return;
       }
       onAuthenticated(data.token);
