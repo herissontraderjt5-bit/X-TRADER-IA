@@ -497,6 +497,11 @@ async function updateSymbolPreferences(symbol, patch) {
   }).eq("symbol", symbol);
   assertNoError(error, "updateSymbolPreferences.update");
 }
+async function bulkUpdateSymbolsAi(aiEnabled) {
+  const sb = getSupabase();
+  const { error } = await sb.from("symbols").update({ ai_enabled: aiEnabled }).not("description", "ilike", "%(Simula\xE7\xE3o)%");
+  assertNoError(error, "bulkUpdateSymbolsAi");
+}
 async function getOpenPositions(mode) {
   const sb = getSupabase();
   let query = sb.from("open_positions").select("*").order("open_time", { ascending: false });
@@ -2670,17 +2675,40 @@ async function runAiCycle() {
       aiStatusReason: "Conex\xE3o MT5 restabelecida. Retome a IA quando estiver pronto."
     });
   }
-  const [risk, strategies, symbols, account, openPositions] = await Promise.all([
+  const [risk, strategies, symbols, account, openPositions, pendingOrders] = await Promise.all([
     getRiskConfig(),
     getStrategies(),
     getSymbols(),
     getEffectiveAccount(mode, runtime.account),
-    getOpenPositions(mode)
+    getOpenPositions(mode),
+    getPendingMt5Orders(100)
   ]);
+  const effectiveOpenPositions = [
+    ...openPositions,
+    ...pendingOrders.filter((o) => o.mode === mode && (o.action_type === "OPEN_BUY" || o.action_type === "OPEN_SELL")).map((o) => ({
+      ticket: o.id,
+      symbol: o.symbol,
+      direction: o.direction === "SELL" ? "SELL" : "BUY",
+      lot: Number(o.lot ?? 0.01),
+      openPrice: 0,
+      currentPrice: 0,
+      sl: Number(o.sl ?? 0),
+      tp: Number(o.tp ?? 0),
+      profit: 0,
+      swap: 0,
+      commission: 0,
+      strategy: String(o.strategy || "IA"),
+      aiScore: Number(o.ai_score ?? 0),
+      openTime: o.created_at,
+      mode,
+      confirmedByMt5: false
+    }))
+  ];
   const isAiActive = appState.aiStatus === "ANALYZING" || appState.aiStatus === "TRADING";
   const symbolUpdates = [];
   const confluenceUpdates = [];
   const initialRegionsCount = enteredRegions.size;
+  const candidates = [];
   for (const sym of symbols) {
     if (mode !== "SIMULATION" && sym.description.includes("(Simula\xE7\xE3o)")) continue;
     const candles = candleStore.get(sym.symbol);
@@ -2714,16 +2742,20 @@ async function runAiCycle() {
     if (!isAiActive || !sym.aiEnabled) continue;
     const dailyLimitCrossed = risk.dailyStopLossMoney > 0 && account.dailyPnL <= -Math.abs(risk.dailyStopLossMoney) || risk.dailyTakeProfitMoney > 0 && account.dailyPnL >= risk.dailyTakeProfitMoney || risk.maxDailyTrades > 0 && account.dailyTradeCount >= risk.maxDailyTrades || risk.maxConsecutiveLosses > 0 && account.consecutiveLosses >= risk.maxConsecutiveLosses;
     if (!confluence.meetsMinimumScore && !dailyLimitCrossed) continue;
+    candidates.push({ sym, confluence });
+  }
+  candidates.sort((a, b) => b.confluence.score - a.confluence.score);
+  for (const { sym, confluence } of candidates) {
     const riskGate = evaluateRiskGate({
       mode,
       realModeConfirmed: appState.realModeConfirmed,
-      connectionOk: getConnectionStatus(mode) !== "DISCONNECTED",
+      connectionOk: getConnectionStatus(mode, runtime.account.lastHeartbeatAt) !== "DISCONNECTED",
       aiStatus: appState.aiStatus,
       account,
       risk,
       symbol: sym,
       confluence,
-      openPositions,
+      openPositions: effectiveOpenPositions,
       alreadyEnteredRegions: enteredRegions
     });
     if (!riskGate.allowed) {
@@ -2767,7 +2799,7 @@ async function runAiCycle() {
     if (mode === "SIMULATION") {
       const ticket = `SIM-${Math.floor(1e5 + Math.random() * 899999)}`;
       const entryPrice = confluence.direction === "BUY" ? sym.ask : sym.bid;
-      await upsertOpenPosition({
+      const newPos = {
         ticket,
         symbol: sym.symbol,
         direction: confluence.direction,
@@ -2784,7 +2816,9 @@ async function runAiCycle() {
         openTime: (/* @__PURE__ */ new Date()).toISOString(),
         mode: "SIMULATION",
         confirmedByMt5: true
-      });
+      };
+      await upsertOpenPosition(newPos);
+      effectiveOpenPositions.push(newPos);
       await updateAppState({ aiStatus: "TRADING", aiStatusReason: `Operando em ${sym.symbol} (${confluence.direction})` });
       await insertAiLog({
         id: `log_${crypto3.randomUUID()}`,
@@ -2817,6 +2851,24 @@ async function runAiCycle() {
           status: "PENDING_EA",
           created_at: nowIso,
           updated_at: nowIso
+        });
+        effectiveOpenPositions.push({
+          ticket: orderId,
+          symbol: sym.symbol,
+          direction: confluence.direction,
+          lot: riskGate.normalizedLot,
+          openPrice: 0,
+          currentPrice: 0,
+          sl: riskGate.slPrice,
+          tp: riskGate.tpPrice,
+          profit: 0,
+          swap: 0,
+          commission: 0,
+          strategy: topStrat,
+          aiScore: confluence.score,
+          openTime: nowIso,
+          mode,
+          confirmedByMt5: false
         });
         await updateAppState({
           aiStatus: "TRADING",
@@ -3072,6 +3124,17 @@ app.post("/api/profiles/:id/apply", requireOperatorAuth, async (req, res, next) 
     }
     await saveRiskConfig(profile.riskConfig);
     await updateAppState({ activeProfileName: profile.name });
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
+app.post("/api/symbols/bulk-ai", requireOperatorAuth, async (req, res, next) => {
+  try {
+    const aiEnabled = Boolean(req.body?.aiEnabled);
+    await bulkUpdateSymbolsAi(aiEnabled);
     const snap = await buildSnapshot();
     await broadcastSnapshot();
     res.json(snap);

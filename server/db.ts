@@ -659,6 +659,15 @@ export async function updateSymbolPreferences(
   assertNoError(error, 'updateSymbolPreferences.update');
 }
 
+export async function bulkUpdateSymbolsAi(aiEnabled: boolean): Promise<void> {
+  const sb = getSupabase();
+  const { error } = await sb
+    .from('symbols')
+    .update({ ai_enabled: aiEnabled })
+    .not('description', 'ilike', '%(Simulação)%');
+  assertNoError(error, 'bulkUpdateSymbolsAi');
+}
+
 export async function getOpenPositions(mode?: ExecutionMode): Promise<OpenPosition[]> {
   const sb = getSupabase();
   let query = sb.from('open_positions').select('*').order('open_time', { ascending: false });

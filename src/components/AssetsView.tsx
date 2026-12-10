@@ -6,6 +6,7 @@ interface AssetsViewProps {
   symbols: SymbolInfo[];
   onToggleFavorite: (symbol: string, nextVal: boolean) => Promise<void>;
   onToggleAiEnabled: (symbol: string, nextVal: boolean) => Promise<void>;
+  onBulkToggleAi: (aiEnabled: boolean) => Promise<void>;
   onUpdateCustomLot: (symbol: string, lot: number | null) => Promise<void>;
   onInspectSymbol: (symbol: string) => void;
 }
@@ -24,12 +25,14 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
   symbols,
   onToggleFavorite,
   onToggleAiEnabled,
+  onBulkToggleAi,
   onUpdateCustomLot,
   onInspectSymbol,
 }) => {
   const [filterCat, setFilterCat] = useState<'ALL' | 'FAVORITES' | SymbolCategory>('ALL');
   const [search, setSearch] = useState('');
   const [editingLot, setEditingLot] = useState<Record<string, string>>({});
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -63,20 +66,57 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
         </div>
       </div>
 
-      {/* Category Filter Segmented Controls */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#11151B] border border-[#232A35] rounded-md w-fit">
-        {(['ALL', 'FAVORITES', 'FOREX', 'CRYPTO', 'METALS', 'INDICES', 'OTHER'] as const).map((cat) => (
-          <button
-            key={cat}
-            type="button"
-            onClick={() => setFilterCat(cat)}
-            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              filterCat === cat ? 'bg-[#1D2430] text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {CATEGORY_LABELS[cat]}
-          </button>
-        ))}
+      {/* Category Filter Segmented Controls + Bulk AI Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#11151B] border border-[#232A35] rounded-md w-fit">
+          {(['ALL', 'FAVORITES', 'FOREX', 'CRYPTO', 'METALS', 'INDICES', 'OTHER'] as const).map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setFilterCat(cat)}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                filterCat === cat ? 'bg-[#1D2430] text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {CATEGORY_LABELS[cat]}
+            </button>
+          ))}
+        </div>
+
+        {symbols.length > 0 && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={async () => {
+                setBulkBusy(true);
+                try {
+                  await onBulkToggleAi(true);
+                } finally {
+                  setBulkBusy(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white cursor-pointer"
+            >
+              Autorizar Todos ({symbols.length})
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={async () => {
+                setBulkBusy(true);
+                try {
+                  await onBulkToggleAi(false);
+                } finally {
+                  setBulkBusy(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium rounded-md bg-[#11151B] hover:bg-[#1A2029] border border-[#232A35] disabled:opacity-50 text-slate-300 cursor-pointer"
+            >
+              Desautorizar Todos
+            </button>
+          </div>
+        )}
       </div>
 
       {filtered.length === 0 ? (

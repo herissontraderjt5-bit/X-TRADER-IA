@@ -446,6 +446,9 @@ export default function App() {
               onToggleAiEnabled={(sym, aiEnabled) =>
                 authedRequest(`/api/symbols/${encodeURIComponent(sym)}`, 'PATCH', { aiEnabled })
               }
+              onBulkToggleAi={(aiEnabled) =>
+                authedRequest('/api/symbols/bulk-ai', 'POST', { aiEnabled })
+              }
               onUpdateCustomLot={(sym, customLot) =>
                 authedRequest(`/api/symbols/${encodeURIComponent(sym)}`, 'PATCH', { customLot })
               }
