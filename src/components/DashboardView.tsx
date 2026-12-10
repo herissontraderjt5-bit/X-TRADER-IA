@@ -16,6 +16,7 @@ interface DashboardViewProps {
   candles: Candle[];
   onControlAi: (action: 'START' | 'PAUSE' | 'STOP') => Promise<void>;
   onSelectMode: (mode: ExecutionMode) => Promise<void>;
+  onManualOrder: (symbol: string, direction: 'BUY' | 'SELL', lot: number) => Promise<void>;
   onNavigateTab: (tab: string) => void;
 }
 
@@ -35,10 +36,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   candles,
   onControlAi,
   onSelectMode,
+  onManualOrder,
   onNavigateTab,
 }) => {
   const { account, aiStatus, aiStatusReason, executionMode, connectionStatus, symbols, openPositions, tradeHistory, riskConfig } =
     snapshot;
+
+  const [manualLot, setManualLot] = React.useState<string>('');
+  const [manualSubmitting, setManualSubmitting] = React.useState<'BUY' | 'SELL' | null>(null);
+  const [manualFeedback, setManualFeedback] = React.useState<string | null>(null);
 
   const isRunning = aiStatus === 'ANALYZING' || aiStatus === 'TRADING';
   const statusInfo = AI_STATUS_META[aiStatus];
@@ -248,6 +254,71 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             candles={candles}
             confluence={activeConfluence}
           />
+
+          {/* Manual Order Test Bar (Compra / Venda) */}
+          {activeSymbolInfo && (
+            <div className="pt-3 border-t border-[#1E242E] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <span className="font-semibold text-white">Ordem Manual ({activeSymbolInfo.symbol})</span>
+                <span className="text-slate-500">·</span>
+                <label htmlFor="manual-lot-input" className="text-slate-400">
+                  Lote:
+                </label>
+                <input
+                  id="manual-lot-input"
+                  type="number"
+                  min={activeSymbolInfo.volumeMin || 0.01}
+                  max={activeSymbolInfo.volumeMax || 100}
+                  step={activeSymbolInfo.volumeStep || 0.01}
+                  value={manualLot !== '' ? manualLot : String(activeSymbolInfo.customLot ?? riskConfig.defaultLot)}
+                  onChange={(e) => setManualLot(e.target.value)}
+                  className="w-20 bg-[#090B0E] border border-[#232A35] rounded px-2 py-1 text-xs font-mono-tabular text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                {manualFeedback && (
+                  <span className="text-[11px] text-emerald-400 mr-1">{manualFeedback}</span>
+                )}
+                <button
+                  type="button"
+                  disabled={manualSubmitting !== null}
+                  onClick={async () => {
+                    const lotVal = Number(manualLot !== '' ? manualLot : activeSymbolInfo.customLot ?? riskConfig.defaultLot);
+                    setManualSubmitting('BUY');
+                    setManualFeedback(null);
+                    try {
+                      await onManualOrder(activeSymbolInfo.symbol, 'BUY', lotVal);
+                      setManualFeedback(`Ordem COMPRA (${activeSymbolInfo.symbol}) enviada!`);
+                    } finally {
+                      setManualSubmitting(null);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {manualSubmitting === 'BUY' ? 'Enviando...' : 'Comprar (BUY)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={manualSubmitting !== null}
+                  onClick={async () => {
+                    const lotVal = Number(manualLot !== '' ? manualLot : activeSymbolInfo.customLot ?? riskConfig.defaultLot);
+                    setManualSubmitting('SELL');
+                    setManualFeedback(null);
+                    try {
+                      await onManualOrder(activeSymbolInfo.symbol, 'SELL', lotVal);
+                      setManualFeedback(`Ordem VENDA (${activeSymbolInfo.symbol}) enviada!`);
+                    } finally {
+                      setManualSubmitting(null);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-md bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {manualSubmitting === 'SELL' ? 'Enviando...' : 'Vender (SELL)'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="xl:col-span-4 bg-[#11151B] border border-[#232A35] rounded-lg p-4 flex flex-col justify-between gap-4">

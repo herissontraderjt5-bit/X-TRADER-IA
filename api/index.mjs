@@ -3152,6 +3152,108 @@ app.post("/api/positions/:ticket/close", requireOperatorAuth, async (req, res, n
     next(err);
   }
 });
+app.post("/api/orders/manual", requireOperatorAuth, async (req, res, next) => {
+  try {
+    const symbolName = String(req.body?.symbol || "").trim();
+    const direction = String(req.body?.direction || "").toUpperCase();
+    const requestedLot = Number(req.body?.lot ?? 0);
+    if (!symbolName || direction !== "BUY" && direction !== "SELL") {
+      res.status(400).json({ error: "Ativo ou dire\xE7\xE3o inv\xE1lida (use BUY ou SELL)." });
+      return;
+    }
+    const [state, risk, allSymbols] = await Promise.all([
+      getAppState(),
+      getRiskConfig(),
+      getSymbols()
+    ]);
+    const sym = allSymbols.find((s) => s.symbol === symbolName);
+    if (!sym) {
+      res.status(404).json({ error: `Ativo ${symbolName} n\xE3o encontrado.` });
+      return;
+    }
+    if (state.executionMode === "REAL" && !state.realModeConfirmed) {
+      res.status(403).json({ error: "Confirme explicitamente o Modo REAL antes de enviar ordens reais." });
+      return;
+    }
+    const rawLot = requestedLot > 0 ? requestedLot : sym.customLot ?? risk.defaultLot;
+    const step = sym.volumeStep > 0 ? sym.volumeStep : 0.01;
+    const clamped = Math.min(sym.volumeMax || 100, Math.max(sym.volumeMin || 0.01, rawLot));
+    const normalizedLot = Number((Math.round(clamped / step) * step).toFixed(2));
+    const pipSize = getPipSize(sym);
+    const entryPrice = direction === "BUY" ? sym.ask || sym.bid : sym.bid || sym.ask;
+    const slDist = Math.max(1, risk.defaultSlPips) * pipSize;
+    const tpDist = Math.max(1, risk.defaultTpPips) * pipSize;
+    const slPrice = Number((direction === "BUY" ? entryPrice - slDist : entryPrice + slDist).toFixed(sym.digits));
+    const tpPrice = Number((direction === "BUY" ? entryPrice + tpDist : entryPrice - tpDist).toFixed(sym.digits));
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    if (state.executionMode === "SIMULATION") {
+      const ticket = `SIM-MAN-${Math.floor(1e5 + Math.random() * 899999)}`;
+      await upsertOpenPosition({
+        ticket,
+        symbol: sym.symbol,
+        direction,
+        lot: normalizedLot,
+        openPrice: entryPrice,
+        currentPrice: entryPrice,
+        sl: slPrice,
+        tp: tpPrice,
+        profit: 0,
+        swap: 0,
+        commission: 0,
+        strategy: "Ordem Manual",
+        aiScore: sym.aiScore,
+        openTime: nowIso,
+        mode: "SIMULATION",
+        confirmedByMt5: true
+      });
+      await insertAiLog({
+        id: `log_${crypto3.randomUUID()}`,
+        timestamp: nowIso,
+        symbol: sym.symbol,
+        direction,
+        score: sym.aiScore,
+        action: "EXECUTED",
+        reason: `Ordem manual simulada: ${direction} ${normalizedLot} lote em ${entryPrice}.`,
+        mode: "SIMULATION",
+        breakdown: []
+      });
+    } else {
+      const orderId = `man_${crypto3.randomUUID()}`;
+      await insertPendingMt5Order({
+        id: orderId,
+        action_type: direction === "BUY" ? "OPEN_BUY" : "OPEN_SELL",
+        symbol: sym.symbol,
+        direction,
+        lot: normalizedLot,
+        sl: slPrice,
+        tp: tpPrice,
+        ticket: null,
+        strategy: "Ordem Manual",
+        ai_score: sym.aiScore,
+        mode: state.executionMode,
+        status: "PENDING_EA",
+        created_at: nowIso,
+        updated_at: nowIso
+      });
+      await insertAiLog({
+        id: `log_${crypto3.randomUUID()}`,
+        timestamp: nowIso,
+        symbol: sym.symbol,
+        direction,
+        score: sym.aiScore,
+        action: "QUEUED_MT5",
+        reason: `Ordem manual enfileirada para o EA MT5 (${direction} ${normalizedLot} lotes, SL ${slPrice}, TP ${tpPrice}).`,
+        mode: state.executionMode,
+        breakdown: []
+      });
+    }
+    const snap = await buildSnapshot();
+    await broadcastSnapshot();
+    res.json(snap);
+  } catch (err) {
+    next(err);
+  }
+});
 app.post("/api/backtest/run", requireOperatorAuth, async (req, res, next) => {
   try {
     const symbolName = typeof req.body?.symbol === "string" ? req.body.symbol : "EURUSD";

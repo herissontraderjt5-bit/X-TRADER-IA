@@ -430,6 +430,9 @@ export default function App() {
               candles={candles}
               onControlAi={(action) => authedRequest('/api/ai/control', 'POST', { action })}
               onSelectMode={(m) => handleSelectMode(m)}
+              onManualOrder={(symbol, direction, lot) =>
+                authedRequest('/api/orders/manual', 'POST', { symbol, direction, lot })
+              }
               onNavigateTab={(tab) => setActiveTab(tab as NavTab)}
             />
           )}
