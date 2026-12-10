@@ -253,7 +253,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 bg-[#0D1015] border-r border-[#1E242E] min-h-screen sticky top-0 h-screen">
         <div className="px-5 py-4 border-b border-[#1E242E]">
           <div className="text-base font-bold tracking-tight text-white whitespace-nowrap">
-            AI Trading MT5
+            X-TRADER
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">Terminal Automatizado</div>
         </div>
@@ -324,7 +324,7 @@ export default function App() {
           >
             <Menu className="w-4 h-4" />
           </button>
-          <span className="text-sm font-bold text-white whitespace-nowrap truncate">AI Trading MT5</span>
+          <span className="text-sm font-bold text-white whitespace-nowrap truncate">X-TRADER</span>
         </div>
 
         <div className="text-xs font-mono-tabular text-emerald-400 whitespace-nowrap shrink-0">
@@ -341,7 +341,7 @@ export default function App() {
           />
           <div className="relative w-64 max-w-[80vw] bg-[#0D1015] border-r border-[#1E242E] h-full flex flex-col p-4 z-10">
             <div className="flex items-center justify-between pb-4 border-b border-[#1E242E]">
-              <span className="text-sm font-bold text-white">AI Trading MT5</span>
+              <span className="text-sm font-bold text-white">X-TRADER</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}

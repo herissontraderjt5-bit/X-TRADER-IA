@@ -78,7 +78,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             {isClaimMode ? <ShieldCheck className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
           </div>
           <div>
-            <h1 className="text-xl font-semibold tracking-tight text-white">AI Trading MT5</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-white">X-TRADER</h1>
             <p className="text-xs text-slate-400">
               {isClaimMode
                 ? 'Configuração inicial de operador'
