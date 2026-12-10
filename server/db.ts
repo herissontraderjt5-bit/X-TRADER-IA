@@ -1,10 +1,13 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import type {
+  AccountMetrics,
   AIDecisionLog,
   AIStatus,
+  Candle,
   ClosedTrade,
   ConfigProfile,
+  ConfluenceAnalysis,
   ExecutionMode,
   OpenPosition,
   RiskConfig,
@@ -893,4 +896,185 @@ export async function updatePendingMt5OrderStatus(
     })
     .eq('id', id);
   assertNoError(error, 'updatePendingMt5OrderStatus');
+}
+
+export async function upsertSymbolsBatch(symbols: SymbolInfo[]): Promise<void> {
+  if (symbols.length === 0) return;
+  const sb = getSupabase();
+  const rows = symbols.map((s) => ({
+    symbol: s.symbol,
+    base_symbol: s.baseSymbol,
+    category: s.category,
+    description: s.description,
+    bid: s.bid,
+    ask: s.ask,
+    spread: s.spread,
+    digits: s.digits,
+    volume_min: s.volumeMin,
+    volume_max: s.volumeMax,
+    volume_step: s.volumeStep,
+    tick_size: s.tickSize,
+    tick_value: s.tickValue,
+    change_pct: s.changePct,
+    trend: s.trend,
+    volume: s.volume,
+    volume_source: s.volumeSource,
+    volatility: s.volatility,
+    signal: s.signal,
+    ai_score: s.aiScore,
+    analysis_status: s.analysisStatus,
+    is_favorite: s.isFavorite,
+    ai_enabled: s.aiEnabled,
+    custom_lot: s.customLot,
+    updated_at: s.updatedAt,
+  }));
+  const { error } = await sb.from('symbols').upsert(rows, { onConflict: 'symbol' });
+  assertNoError(error, 'upsertSymbolsBatch');
+}
+
+export interface Mt5RuntimeRow {
+  account: AccountMetrics;
+  enteredRegions: string[];
+  bridgeStatus: 'NO_REQUEST_YET' | 'CONNECTED' | 'AUTH_ERROR';
+  bridgeNote: string;
+  lastBridgeAttemptAt: string | null;
+}
+
+const DEFAULT_RUNTIME_ACCOUNT: AccountMetrics = {
+  balance: 0,
+  equity: 0,
+  freeMargin: 0,
+  marginUsed: 0,
+  marginLevel: 0,
+  dailyPnL: 0,
+  totalTrades: 0,
+  wins: 0,
+  losses: 0,
+  winRate: 0,
+  cumulativePnL: 0,
+  consecutiveLosses: 0,
+  dailyTradeCount: 0,
+  brokerName: 'Aguardando EA MetaTrader 5',
+  accountNumber: '—',
+  currency: 'USD',
+  leverage: 0,
+  tradeAllowed: false,
+  mt5TradeMode: 'UNKNOWN',
+  lastHeartbeatAt: null,
+};
+
+export async function getMt5Runtime(): Promise<Mt5RuntimeRow> {
+  const sb = getSupabase();
+  const { data, error } = await sb
+    .from('mt5_runtime')
+    .select('*')
+    .eq('id', 1)
+    .maybeSingle();
+  assertNoError(error, 'getMt5Runtime');
+  if (!data) {
+    return {
+      account: { ...DEFAULT_RUNTIME_ACCOUNT },
+      enteredRegions: [],
+      bridgeStatus: 'NO_REQUEST_YET',
+      bridgeNote: 'Nenhuma requisição do EA MT5 chegou a este servidor ainda.',
+      lastBridgeAttemptAt: null,
+    };
+  }
+  const row = data as Record<string, unknown>;
+  return {
+    account: parseJsonField<AccountMetrics>(row.account_json),
+    enteredRegions: parseJsonField<string[]>(row.entered_regions) || [],
+    bridgeStatus: String(row.bridge_status || 'NO_REQUEST_YET') as Mt5RuntimeRow['bridgeStatus'],
+    bridgeNote: String(row.bridge_note || ''),
+    lastBridgeAttemptAt: row.last_bridge_attempt_at ? String(row.last_bridge_attempt_at) : null,
+  };
+}
+
+export async function saveMt5Runtime(patch: Partial<Mt5RuntimeRow>): Promise<void> {
+  const current = await getMt5Runtime();
+  const next: Mt5RuntimeRow = {
+    account: patch.account ?? current.account,
+    enteredRegions: patch.enteredRegions ?? current.enteredRegions,
+    bridgeStatus: patch.bridgeStatus ?? current.bridgeStatus,
+    bridgeNote: patch.bridgeNote ?? current.bridgeNote,
+    lastBridgeAttemptAt:
+      patch.lastBridgeAttemptAt !== undefined ? patch.lastBridgeAttemptAt : current.lastBridgeAttemptAt,
+  };
+  const sb = getSupabase();
+  const { error } = await sb.from('mt5_runtime').upsert(
+    {
+      id: 1,
+      account_json: next.account,
+      entered_regions: next.enteredRegions,
+      bridge_status: next.bridgeStatus,
+      bridge_note: next.bridgeNote,
+      last_bridge_attempt_at: next.lastBridgeAttemptAt,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+  assertNoError(error, 'saveMt5Runtime');
+}
+
+export async function upsertSymbolCandlesBatch(
+  items: { symbol: string; candles?: Candle[]; confluence?: ConfluenceAnalysis | null }[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const sb = getSupabase();
+  const now = new Date().toISOString();
+  const rows = items.map((item) => {
+    const row: Record<string, unknown> = {
+      symbol: item.symbol,
+      updated_at: now,
+    };
+    if (item.candles !== undefined) {
+      row.candles_json = item.candles;
+    }
+    if (item.confluence !== undefined) {
+      row.confluence_json = item.confluence;
+    }
+    return row;
+  });
+  const { error } = await sb.from('symbol_candles').upsert(rows, { onConflict: 'symbol' });
+  assertNoError(error, 'upsertSymbolCandlesBatch');
+}
+
+export async function getSymbolCandles(
+  symbol: string
+): Promise<{ candles: Candle[]; confluence: ConfluenceAnalysis | null }> {
+  const sb = getSupabase();
+  const { data, error } = await sb
+    .from('symbol_candles')
+    .select('candles_json, confluence_json')
+    .eq('symbol', symbol)
+    .maybeSingle();
+  assertNoError(error, 'getSymbolCandles');
+  if (!data) return { candles: [], confluence: null };
+  const row = data as { candles_json: unknown; confluence_json: unknown };
+  return {
+    candles: parseJsonField<Candle[]>(row.candles_json) || [],
+    confluence: row.confluence_json ? parseJsonField<ConfluenceAnalysis>(row.confluence_json) : null,
+  };
+}
+
+export async function getAllSymbolCandles(): Promise<{
+  candlesMap: Map<string, Candle[]>;
+  confluencesMap: Record<string, ConfluenceAnalysis>;
+}> {
+  const sb = getSupabase();
+  const { data, error } = await sb.from('symbol_candles').select('symbol, candles_json, confluence_json');
+  assertNoError(error, 'getAllSymbolCandles');
+  const candlesMap = new Map<string, Candle[]>();
+  const confluencesMap: Record<string, ConfluenceAnalysis> = {};
+  for (const r of data || []) {
+    const row = r as { symbol: string; candles_json: unknown; confluence_json: unknown };
+    const candles = parseJsonField<Candle[]>(row.candles_json) || [];
+    if (candles.length > 0) {
+      candlesMap.set(row.symbol, candles);
+    }
+    if (row.confluence_json) {
+      confluencesMap[row.symbol] = parseJsonField<ConfluenceAnalysis>(row.confluence_json);
+    }
+  }
+  return { candlesMap, confluencesMap };
 }
